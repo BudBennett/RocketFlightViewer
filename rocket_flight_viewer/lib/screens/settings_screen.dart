@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../controllers/flight_controller.dart';
 import '../utils/theme_utils.dart';
+import '../widgets/firmware_widgets.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -421,6 +422,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
+
+            const SizedBox(height: 24),
+
+            // ----------------------------------------------------------------
+            // Payload firmware (field update via the UART bootloader)
+            // ----------------------------------------------------------------
+            Text(
+              'Payload Firmware',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            FirmwareCard(ctrl: ctrl),
 
             const SizedBox(height: 24),
 

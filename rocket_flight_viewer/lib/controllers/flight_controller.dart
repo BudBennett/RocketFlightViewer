@@ -5,7 +5,9 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/firmware_package.dart';
 import '../models/lps22hb.dart' as lps22hb;
 import '../models/flight_sample.dart';
 import '../models/comm_entry.dart';
@@ -15,6 +17,7 @@ import '../models/live_sample.dart';
 import '../services/base_serial_service.dart';
 import '../services/serial_service.dart';
 import '../services/android_serial_service.dart';
+import '../services/bootloader_service.dart';
 import '../services/payload_service.dart';
 
 enum AppStatus { disconnected, connected, busy, error }
@@ -33,6 +36,7 @@ class FlightController extends ChangeNotifier {
       notifyListeners();
     };
     _loadPrefs();
+    _loadBundledFirmware();
   }
 
   Future<void> _loadPrefs() async {
@@ -62,7 +66,6 @@ class FlightController extends ChangeNotifier {
   String? selectedPort;
   FlightData? flightData;
   FlightStats? flightStats;
-  FlightStats? _picStats; // PIC-reported stats from 'F' command, for CSV export only
   int? configThrMg;
   int? configLpfSetting;
   int? configFastMaxS;
@@ -86,6 +89,38 @@ class FlightController extends ChangeNotifier {
   List<(bool, int)> flightSlots = []; // (valid, totalCount) per slot, index 0-7
   int? nextSlot;
   int selectedSlot = 0;
+
+  // ---- Field firmware update (UART bootloader, payload fw 2.1.0+) ----
+  PayloadFirmwareInfo? payloadFw; // null = not asked yet, or pre-2.1.0 (no 'V' reply)
+  bool fwQueried = false;         // 'V' has been tried on this connection
+  FirmwarePackage? _bundledFw;    // assets/firmware/firmware.rfw
+  FirmwarePackage? loadedFw;      // "Load firmware from file" (this session only)
+  FirmwarePackage? get firmwarePackage => loadedFw ?? _bundledFw;
+  bool updateBannerDismissed = false;
+  bool updating = false;
+  // Set when the payload answered as the bootloader with no valid app (an
+  // update was interrupted). The payload then only accepts a full reinstall.
+  BootloaderInfo? bootloaderResident;
+  // (product, baro) of the last payload identified this session — the
+  // bootloader can't report them, so recovery uses this as the default pick.
+  (int, int)? lastIdentity;
+
+  /// Image in [firmwarePackage] for the connected payload's hardware.
+  FirmwareImage? get matchingImage {
+    final fw = payloadFw, pt = productType, pkg = firmwarePackage;
+    if (fw == null || pt == null || pkg == null) return null;
+    return pkg.imageFor(pt, baroType, fw.devid);
+  }
+
+  bool get canUpdateFirmware =>
+      payloadFw?.updatable == true && matchingImage != null && !payloadSleeping;
+
+  bool get updateAvailable =>
+      canUpdateFirmware && matchingImage!.version > payloadFw!.version;
+
+  /// Payload answered 'I' but not 'V' (or 'V' says no bootloader).
+  bool get needsFactoryUpdate =>
+      fwQueried && productType != null && payloadFw?.updatable != true;
 
   int? batteryAdcCounts;
   // Vbat = counts × (3.3 / 1023) × 2 — VDD ref (XC6206 3.3V), 1MΩ/1MΩ divider → ~6.45mV/count
@@ -135,7 +170,10 @@ class FlightController extends ChangeNotifier {
     _serial.onDisconnect = null;
     _serial.disconnect();
     status = AppStatus.disconnected;
-    statusMessage = 'Payload unplugged';
+    statusMessage = updating
+        ? 'Payload unplugged during firmware update — reconnect and reinstall'
+        : 'Payload unplugged';
+    _resetFirmwareState();
     productType = null;
     baroType = 1;
     batteryAdcCounts = null;
@@ -149,7 +187,6 @@ class FlightController extends ChangeNotifier {
     selectedSlot = 0;
     flightData = null;
     flightStats = null;
-    _picStats = null;
     downloadProgress = 0.0;
     payloadSleeping = false;
     notifyListeners();
@@ -169,11 +206,11 @@ class FlightController extends ChangeNotifier {
       batteryAdcCounts = null;
       flightData = null;
       flightStats = null;
-      _picStats = null;
       flightSlots = [];
       nextSlot = null;
       selectedSlot = 0;
       payloadSleeping = false;
+      _resetFirmwareState();
       status = AppStatus.connected;
       statusMessage = 'Connected to $selectedPort';
       _fetchOnConnect();
@@ -185,6 +222,10 @@ class FlightController extends ChangeNotifier {
 
   Future<void> _fetchOnConnect() async {
     await _fetchProductType();
+    // No answer to 'I': the payload may be sitting in the bootloader (an
+    // interrupted update, or a stray 'U'). Check before reporting an error.
+    if (productType == null && await _probeBootloader()) return;
+    await _fetchFirmwareInfo();
     await _fetchConfigOnConnect();
     await _fetchBatteryVoltage();
     if (isPro) await fetchFlightDirectory();
@@ -205,8 +246,194 @@ class FlightController extends ChangeNotifier {
     if (info != null && (info.$1 == 2 || info.$1 == 3)) {
       productType = info.$1;
       baroType = info.$2;
+      lastIdentity = (info.$1, info.$2);
       notifyListeners();
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Field firmware update
+  // ---------------------------------------------------------------------------
+
+  Future<void> _loadBundledFirmware() async {
+    try {
+      final text = await rootBundle.loadString('assets/firmware/firmware.rfw');
+      _bundledFw = FirmwarePackage.parse(text, 'built-in');
+    } catch (e) {
+      debugPrint('No usable bundled firmware: $e');
+      _bundledFw = null;
+    }
+    notifyListeners();
+  }
+
+  void _resetFirmwareState() {
+    payloadFw = null;
+    fwQueried = false;
+    bootloaderResident = null;
+    updateBannerDismissed = false;
+    updating = false;
+    downloadProgress = 0.0;
+  }
+
+  Future<void> _fetchFirmwareInfo() async {
+    payloadFw = await _payload.getFirmwareInfo();
+    fwQueried = true;
+    notifyListeners();
+  }
+
+  /// Returns true if the payload is in the bootloader with no valid app — the
+  /// connection then stays in "update mode" (no polling, recovery UI only).
+  /// A bootloader with a valid app (e.g. stray 'U') is told to restart into
+  /// the app, and the normal connect sequence continues.
+  Future<bool> _probeBootloader() async {
+    final bl = BootloaderService(_serial);
+    await bl.resync();
+    final inf = await bl.info();
+    if (inf == null) return false;
+    if (inf.appValid) {
+      statusMessage = 'Payload was in update mode — restarting it…';
+      notifyListeners();
+      try {
+        await bl.reset();
+      } on FirmwareUpdateException catch (_) {}
+      await _waitForApp();
+      return false;
+    }
+    bootloaderResident = inf;
+    status = AppStatus.error;
+    statusMessage = 'Payload is in update mode — firmware must be reinstalled';
+    notifyListeners();
+    return true;
+  }
+
+  /// After a reset, polls 'I' until the app answers (up to ~5 s).
+  Future<bool> _waitForApp() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    await Future.delayed(const Duration(milliseconds: 500));
+    while (DateTime.now().isBefore(deadline)) {
+      if (status == AppStatus.disconnected) return false;
+      await _fetchProductType();
+      if (productType != null) return true;
+    }
+    return false;
+  }
+
+  /// Writes [img] to the payload: 'U' into the bootloader (skipped if it is
+  /// already resident), write + read-back verify every app row, 'd', then
+  /// re-identifies the restarted app. Flights in SPI EEPROM and settings in
+  /// PIC data EEPROM are not touched.
+  Future<void> updateFirmware(FirmwareImage img) async {
+    if (liveActive) stopLive();
+    _batteryTimer?.cancel();
+    _batteryTimer = null;
+    updating = true;
+    updateBannerDismissed = true;
+    downloadProgress = 0.0;
+    _busy('Starting firmware update…');
+    final bl = BootloaderService(_serial);
+    try {
+      if (bootloaderResident == null) {
+        if (!await _payload.enterBootloader()) {
+          throw FirmwareUpdateException('Payload did not accept the update command');
+        }
+        // App resets into the bootloader; drop any reset-transient bytes.
+        await Future.delayed(const Duration(milliseconds: 500));
+        _serial.flushRx();
+      } else {
+        await bl.resync();
+      }
+      await bl.flash(img, onProgress: (p, msg) {
+        downloadProgress = p;
+        statusMessage = msg;
+        notifyListeners();
+      });
+    } on FirmwareUpdateException catch (e) {
+      if (status == AppStatus.disconnected) return; // unplugged — message already set
+      updating = false;
+      downloadProgress = 0.0;
+      if (e.appInvalid) {
+        await bl.resync();
+        bootloaderResident = await bl.info();
+        _error('Update failed: $e. Payload is in update mode — retry the install.');
+      } else {
+        _error('Update failed: $e');
+        _scheduleBatteryPoll();
+      }
+      return;
+    }
+
+    // Image verified and marked valid; the payload is restarting into it.
+    bootloaderResident = null;
+    downloadProgress = 0.0;
+    statusMessage = 'Restarting payload…';
+    notifyListeners();
+    productType = null;
+    payloadFw = null;
+    fwQueried = false;
+    final up = await _waitForApp();
+    updating = false;
+    if (status == AppStatus.disconnected) return;
+    if (!up) {
+      _error('Firmware written and verified, but the payload did not restart — unplug/replug it');
+      return;
+    }
+    status = AppStatus.connected;
+    await _fetchFirmwareInfo();
+    await _fetchConfigOnConnect();
+    await _fetchBatteryVoltage();
+    if (isPro) await fetchFlightDirectory();
+    _scheduleBatteryPoll();
+    if (status == AppStatus.error) return;
+    if (payloadFw?.version == img.version) {
+      _done('Firmware updated to ${img.version}');
+    } else {
+      _error('Update finished, but payload reports ${payloadFw?.version ?? 'no version'}');
+    }
+  }
+
+  /// Loads a .rfw firmware package from a file; it replaces the built-in
+  /// package for the rest of this session. Returns an error message, or null.
+  Future<String?> loadFirmwareFile() async {
+    try {
+      final String text;
+      final String name;
+      if (Platform.isAndroid) {
+        final r = await FilePicker.pickFiles(
+            dialogTitle: 'Open firmware package', type: FileType.any, withData: true);
+        if (r == null || r.files.isEmpty) return null;
+        final f = r.files.first;
+        if (f.bytes == null) return 'Cannot read file';
+        text = utf8.decode(f.bytes!);
+        name = f.name;
+      } else {
+        final r = await FilePicker.pickFiles(
+            dialogTitle: 'Open firmware package',
+            type: FileType.custom,
+            allowedExtensions: ['rfw']);
+        final path = r?.files.firstOrNull?.path;
+        if (path == null) return null;
+        text = await File(path).readAsString();
+        name = path.split(RegExp(r'[/\\]')).last;
+      }
+      loadedFw = FirmwarePackage.parse(text, name);
+      updateBannerDismissed = false;
+      notifyListeners();
+      return null;
+    } on FormatException catch (e) {
+      return 'Not a valid firmware package: ${e.message}';
+    } catch (e) {
+      return 'Could not load firmware: $e';
+    }
+  }
+
+  void useBuiltInFirmware() {
+    loadedFw = null;
+    notifyListeners();
+  }
+
+  void dismissUpdateBanner() {
+    updateBannerDismissed = true;
+    notifyListeners();
   }
 
   Future<void> _fetchConfigOnConnect() async {
@@ -245,7 +472,9 @@ class FlightController extends ChangeNotifier {
   }
 
   Future<void> _pollBattery() async {
-    if (!isConnected || isBusy) return;
+    // Never talk to the bootloader with app commands: any byte restarts its
+    // idle timeout (and it can't answer 'B' anyway).
+    if (!isConnected || isBusy || updating || bootloaderResident != null) return;
     final counts = await _payload.getBatteryVoltage();
     if (counts != null) {
       batteryAdcCounts = counts;
@@ -262,6 +491,7 @@ class FlightController extends ChangeNotifier {
     _serial.disconnect();
     status = AppStatus.disconnected;
     statusMessage = 'Disconnected';
+    _resetFirmwareState();
     productType = null;
     baroType = 1;
     batteryAdcCounts = null;
@@ -275,7 +505,6 @@ class FlightController extends ChangeNotifier {
     selectedSlot = 0;
     flightData = null;
     flightStats = null;
-    _picStats = null;
     downloadProgress = 0.0;
     payloadSleeping = false;
     notifyListeners();
@@ -334,10 +563,8 @@ class FlightController extends ChangeNotifier {
     if (data != null) {
       flightData = data;
       flightStats = FlightStats.fromData(data);
-      _picStats = await _payload.getFlightStats();
       _done('Downloaded ${data.metadata.totalCount} samples');
     } else {
-      _picStats = null;
       _error('Download failed — check connection or no data recorded');
     }
   }
@@ -433,14 +660,6 @@ class FlightController extends ChangeNotifier {
     // than trusting a stored one. Stats/chart displays subtract this from
     // time_s to align on true ignition.
     sb.writeln('# ignition_offset_ms=${data.ignitionOffsetMs}');
-    final pic = _picStats;
-    if (pic != null) {
-      // Apply ODR correction to fast-phase apogee time; landing is slow-phase (timer-driven) so no correction needed.
-      final nomMs = data.metadata.fastPeriodMs.toDouble();
-      final actMs = data.metadata.actualFastPeriodMs > 0 ? data.metadata.actualFastPeriodMs : nomMs;
-      final correctedApogeeMs = (pic.timeApogeeMs * actMs / nomMs).round();
-      sb.writeln('# pic_apogee_ms=$correctedApogeeMs  pic_landing_ms=${pic.timeRecoveryMs}');
-    }
     sb.writeln('time_s,raw_press,altitude_m,accel_x_mg,accel_y_mg,accel_z_mg,accel_mag_g,gyro_x_dps,gyro_y_dps,gyro_z_dps');
 
     for (final s in data.samples) {

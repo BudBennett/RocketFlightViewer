@@ -6,6 +6,7 @@ import '../widgets/flight_chart.dart';
 import '../widgets/live_widget.dart';
 import '../widgets/stats_widget.dart';
 import '../widgets/monitor_widget.dart';
+import '../widgets/firmware_widgets.dart';
 import 'settings_screen.dart';
 import 'history_screen.dart';
 
@@ -123,6 +124,7 @@ class _FlightDataTabState extends State<_FlightDataTab> {
     return Column(
       children: [
         if (ctrl.isConnected) _FlightDataActionRow(ctrl: ctrl),
+        if (ctrl.isConnected) FirmwareBanner(ctrl: ctrl),
         Expanded(child: _buildContent(context, ctrl)),
       ],
     );
@@ -240,7 +242,9 @@ class _FlightDataTabState extends State<_FlightDataTab> {
 
     return Center(
       child: Text(
-        ctrl.isConnected
+        ctrl.bootloaderResident != null
+            ? 'Payload is in update mode'
+            : ctrl.isConnected
             ? 'Press Download Data to retrieve flight data'
             : Platform.isAndroid
                 ? 'Connect a USB device and tap Connect'
@@ -258,6 +262,10 @@ class _FlightDataActionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final disableNonLive = ctrl.isBusy || ctrl.liveActive;
+
+    // In update mode only the bootloader is listening — app commands would
+    // go unanswered (and keep resetting its idle timer).
+    if (ctrl.bootloaderResident != null) return const SizedBox.shrink();
 
     if (ctrl.payloadSleeping) {
       // No app-side "Reconnect" anymore — the firmware only wakes on a real

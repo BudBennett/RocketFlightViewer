@@ -1,6 +1,6 @@
 import '../models/flight_data.dart';
+import '../models/firmware_package.dart';
 import '../models/flight_sample.dart';
-import '../models/flight_stats.dart';
 import '../models/live_sample.dart';
 import 'base_serial_service.dart';
 
@@ -30,50 +30,6 @@ class PayloadService {
     if (!_serial.sendBytes([0x45])) return false; // 'E'
     final data = await _serial.readBytes(1, timeoutMs: 5000);
     return data != null && data[0] == 0x41; // 'A'
-  }
-
-  Future<FlightStats?> getFlightStats() async {
-    _serial.flushRx();
-    if (!_serial.sendBytes([0x46])) return null; // 'F'
-    // 24 bytes: flight_time_ms(3) max_accel_mg(2) min_raw_press(4)
-    //           time_burnout_ms(3) time_apogee_ms(3) time_recovery_ms(3)
-    //           ground_raw_press(3) ground_raw_temp(3)
-    final data = await _serial.readBytes(24, timeoutMs: 2000);
-    if (data == null) return null;
-
-    var offset = 0;
-
-    int readU24() {
-      final v = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16);
-      offset += 3;
-      return v;
-    }
-
-    int readU16() {
-      final v = data[offset] | (data[offset + 1] << 8);
-      offset += 2;
-      return v;
-    }
-
-    int readU32() {
-      final v = data[offset] |
-          (data[offset + 1] << 8) |
-          (data[offset + 2] << 16) |
-          (data[offset + 3] << 24);
-      offset += 4;
-      return v;
-    }
-
-    return FlightStats(
-      flightTimeMs:   readU24(),
-      maxAccelMg:     readU16(),
-      minRawPress:    readU32(),
-      timeBurnoutMs:  readU24(),
-      timeApogeeMs:   readU24(),
-      timeRecoveryMs: readU24(),
-      groundRawPress: readU24(),
-      groundRawTemp:  readU24(),
-    );
   }
 
   // PRO only: flight directory query. Returns (nextSlot, slots) where slots
@@ -207,6 +163,27 @@ class PayloadService {
     final productType = data[0] & 0x0F;
     final baroType = (data[0] >> 4) == 0 ? 1 : (data[0] >> 4);
     return (productType, baroType);
+  }
+
+  // 'V' (firmware 2.1.0+): major, minor, patch, DEVID lo/hi, flags (bit0 =
+  // bootloader build / field-updatable). Older firmware ignores 'V' and
+  // never replies, so a null here means "pre-2.1.0, not field-updatable".
+  Future<PayloadFirmwareInfo?> getFirmwareInfo() async {
+    _serial.flushRx();
+    if (!_serial.sendBytes([0x56])) return null; // 'V'
+    final d = await _serial.readBytes(6, timeoutMs: 700);
+    if (d == null) return null;
+    return PayloadFirmwareInfo(
+        FwVersion(d[0], d[1], d[2]), d[3] | (d[4] << 8), (d[5] & 1) != 0);
+  }
+
+  // 'U' (bootloader builds only): firmware acks 'A', sets its EEPROM request
+  // flag and resets into the bootloader, which then stays resident.
+  Future<bool> enterBootloader() async {
+    _serial.flushRx();
+    if (!_serial.sendBytes([0x55])) return false; // 'U'
+    final data = await _serial.readBytes(1, timeoutMs: 1000);
+    return data != null && data[0] == 0x41; // 'A'
   }
 
   Future<int?> getBatteryVoltage() async {
