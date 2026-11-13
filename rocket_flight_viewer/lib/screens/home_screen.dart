@@ -392,7 +392,7 @@ class _MemoryStatus extends StatelessWidget {
         st.canArm
             ? text
             : '$text — FULL: needs ${kb(st.reserveBytes)} to arm. '
-                'Download and erase, or lower the reserve in Settings.',
+                'Download and erase, or shorten Descent Recording Time in Settings.',
         style: st.canArm ? small : small?.copyWith(color: Colors.orange),
       ),
     );

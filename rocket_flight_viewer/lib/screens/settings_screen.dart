@@ -346,8 +346,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                       if (fastMax > maxS) {
                         return Text(
-                          'Max allowed: $maxS s at $hzLabel (with a $_reserveMin min reserve, '
-                          'more would not fit in the payload memory).',
+                          'Max allowed: $maxS s at $hzLabel (with $_reserveMin min of descent '
+                          'recording, more would not fit in the payload memory).',
                           style: style?.copyWith(color: Colors.orange),
                         );
                       }
@@ -357,13 +357,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       );
                     }),
                     const SizedBox(height: 16),
-                    Text('Arm Reserve',
+                    Text('Descent Recording Time',
                         style: Theme.of(context).textTheme.labelLarge),
                     const SizedBox(height: 4),
                     Text(
-                      'Minutes of slow (1 Hz) recording that must fit, on top of the fast '
-                      'phase maximum, before the payload will arm. Flights are kept until '
-                      'you erase, so this sets when the payload says it\'s full. Range 1–60 min.',
+                      'How long to keep recording (once per second) after the fast phase — '
+                      'long enough to cover the parachute descent. Recording also stops '
+                      'automatically when landing is detected. The payload only arms if a '
+                      'full fast phase plus this much time fits in its free memory. '
+                      'Range 1–60 min.',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(color: secondaryTextColor(context)),
                     ),
                     const SizedBox(height: 12),
@@ -426,20 +428,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                       final reserve = armReserveBytes(fastMax, _odrSel, r);
                       if (!st.known) {
-                        return Text('Reserve: ${_kb(reserve)} per flight. '
+                        return Text('Space needed to arm: ${_kb(reserve)}. '
                             'Memory size unknown until the payload is erased.',
                             style: style?.copyWith(color: secondaryTextColor(context)));
                       }
                       if (reserve > st.sizeBytes) {
                         return Text(
-                          'Reserve ${_kb(reserve)} is larger than the payload memory '
-                          '(${_kb(st.sizeBytes)}) — lower it or the fast phase maximum.',
+                          'Needs ${_kb(reserve)} to arm — more than the payload memory '
+                          '(${_kb(st.sizeBytes)}). Shorten this or the fast phase.',
                           style: style?.copyWith(color: Colors.orange),
                         );
                       }
                       final more = st.freeBytes ~/ reserve;
                       return Text(
-                        'Reserve: ${_kb(reserve)} per flight. Memory ${_kb(st.sizeBytes)}, '
+                        'Space needed to arm: ${_kb(reserve)}. Memory ${_kb(st.sizeBytes)}, '
                         '${_kb(st.freeBytes)} free — room for at least $more more '
                         'flight${more == 1 ? '' : 's'} (typical flights use much less).',
                         style: style?.copyWith(
