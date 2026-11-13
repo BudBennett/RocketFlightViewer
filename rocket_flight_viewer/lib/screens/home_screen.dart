@@ -16,8 +16,8 @@ Future<void> _saveFlightData(BuildContext context, FlightController ctrl) async 
 }
 
 String _saveFlightDataLabel(FlightController ctrl) {
-  final slot = ctrl.flightData?.metadata.slotIndex;
-  return slot != null ? 'Save Flight${slot + 1} Data' : 'Save Flight Data';
+  final n = ctrl.flightData?.metadata.flightNumber;
+  return n != null ? 'Save Flight $n Data' : 'Save Flight Data';
 }
 
 class HomeScreen extends StatefulWidget {
@@ -244,6 +244,13 @@ class _FlightDataTabState extends State<_FlightDataTab> {
       child: Text(
         ctrl.bootloaderResident != null
             ? 'Payload is in update mode'
+            : ctrl.isLegacy
+            ? 'This payload\'s firmware is too old for this Viewer.\n'
+                'Update it (Settings → Payload Firmware) to read flights.'
+            : ctrl.isConnected && ctrl.storage != null && !ctrl.storage!.known
+            ? 'Payload memory is not set up yet — press Erase to set it up.'
+            : ctrl.isConnected && ctrl.hasStorage && ctrl.flights.isEmpty
+            ? 'No flights stored on the payload'
             : ctrl.isConnected
             ? 'Press Download Data to retrieve flight data'
             : Platform.isAndroid
@@ -282,7 +289,18 @@ class _FlightDataActionRow extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Wrap(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _actions(context, disableNonLive),
+          if (ctrl.storage != null) _MemoryStatus(ctrl: ctrl),
+        ],
+      ),
+    );
+  }
+
+  Widget _actions(BuildContext context, bool disableNonLive) {
+    return Wrap(
         spacing: 8,
         runSpacing: 4,
         children: [
@@ -297,10 +315,12 @@ class _FlightDataActionRow extends StatelessWidget {
                 final ok = await showDialog<bool>(
                   context: context,
                   builder: (_) => AlertDialog(
-                    title: const Text('Erase flight data?'),
-                    content: Text(ctrl.isPro
-                        ? 'This will permanently delete all recorded flights (all 8 slots) on the payload.'
-                        : 'This will permanently delete all recorded flight data on the payload.'),
+                    title: const Text('Erase payload memory?'),
+                    content: Text(ctrl.flights.isEmpty
+                        ? 'This clears the payload memory and checks its size.'
+                        : 'This will permanently delete all ${ctrl.flights.length} '
+                            'flight${ctrl.flights.length == 1 ? '' : 's'} on the payload. '
+                            'Flight numbering restarts at 1.'),
                     actions: [
                       TextButton(
                         onPressed: () => Navigator.pop(context, false),
@@ -337,13 +357,50 @@ class _FlightDataActionRow extends StatelessWidget {
             onPressed: () => ctrl.sleepForCharging(),
           ),
         ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Memory status line: size, flights, free space, whether it will arm
+// ---------------------------------------------------------------------------
+
+class _MemoryStatus extends StatelessWidget {
+  final FlightController ctrl;
+  const _MemoryStatus({required this.ctrl});
+
+  @override
+  Widget build(BuildContext context) {
+    final st = ctrl.storage!;
+    final small = Theme.of(context).textTheme.bodySmall;
+    if (!st.known) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Text(
+          'Memory not set up — the payload won\'t arm until you press Erase.',
+          style: small?.copyWith(color: Colors.orange),
+        ),
+      );
+    }
+    String kb(int b) => '${(b / 1024).toStringAsFixed(b < 10240 ? 1 : 0)} KB';
+    final n = st.flightCount;
+    final text = 'Memory ${kb(st.sizeBytes)}: $n flight${n == 1 ? '' : 's'}, '
+        '${kb(st.freeBytes)} free';
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Text(
+        st.canArm
+            ? text
+            : '$text — FULL: needs ${kb(st.reserveBytes)} to arm. '
+                'Download and erase, or lower the reserve in Settings.',
+        style: st.canArm ? small : small?.copyWith(color: Colors.orange),
       ),
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// Download button — plain for STANDARD, flight-slot picker menu for PRO
+// Download button — picker menu listing the flights in payload memory
 // ---------------------------------------------------------------------------
 
 class _DownloadButton extends StatelessWidget {
@@ -353,34 +410,26 @@ class _DownloadButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!ctrl.isPro) {
-      return _ActionButton(
-        label: 'Download Data',
-        icon: Icons.download,
-        busy: disabled,
-        onPressed: () => ctrl.downloadFlight(),
-      );
-    }
-
-    final slots = ctrl.flightSlots;
-    final ready = !disabled && slots.length == 8;
+    final flights = ctrl.flights;
+    final ready = !disabled && flights.isNotEmpty;
     final outline = Theme.of(context).colorScheme.outline;
+
+    String dur(Duration d) => d.inMinutes > 0
+        ? '${d.inMinutes} min ${d.inSeconds % 60} s'
+        : '${d.inSeconds} s';
 
     return PopupMenuButton<int>(
       enabled: ready,
       tooltip: 'Select flight to download',
-      onSelected: (slot) {
-        ctrl.selectSlot(slot);
-        ctrl.downloadFlight();
-      },
-      itemBuilder: (context) => List.generate(8, (i) {
-        final (valid, total) = slots[i];
-        final isNext = i == ctrl.nextSlot;
-        final label = valid
-            ? 'Flight ${i + 1} ($total samples)${isNext ? ' — next' : ''}'
-            : 'Flight ${i + 1} (empty)${isNext ? ' — next' : ''}';
-        return PopupMenuItem(value: i, enabled: valid, child: Text(label));
-      }),
+      onSelected: (i) => ctrl.downloadFlight(flights[i]),
+      itemBuilder: (context) => [
+        for (var i = 0; i < flights.length; i++)
+          PopupMenuItem(
+            value: i,
+            child: Text('Flight ${flights[i].number}  '
+                '(${dur(flights[i].duration)}, ${flights[i].totalCount} samples)'),
+          ),
+      ],
       child: IgnorePointer(
         child: OutlinedButton.icon(
           icon: const Icon(Icons.download, size: 16),
@@ -561,7 +610,13 @@ class _ProductChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final label = productType == 2 ? 'STD' : productType == 3 ? 'PRO' : 'v$productType';
+    // Unified (2.2.0+) payloads show no product chip label beyond the memory
+    // line; older firmware is flagged so it's obvious why nothing works.
+    final label = productType == 2
+        ? 'STD (old fw)'
+        : productType == 3
+        ? 'PRO (old fw)'
+        : 'v2.2+';
     final color = Theme.of(context).colorScheme.outline;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),

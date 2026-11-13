@@ -14,6 +14,7 @@ import '../models/comm_entry.dart';
 import '../models/flight_data.dart';
 import '../models/flight_stats.dart';
 import '../models/live_sample.dart';
+import '../models/payload_storage.dart';
 import '../services/base_serial_service.dart';
 import '../services/serial_service.dart';
 import '../services/android_serial_service.dart';
@@ -21,13 +22,6 @@ import '../services/bootloader_service.dart';
 import '../services/payload_service.dart';
 
 enum AppStatus { disconnected, connected, busy, error }
-
-/// Bytes available for samples in one flight's storage. Both variants use
-/// 64 KB per flight (STANDARD: whole EEPROM; PRO: one of 8 slots in the
-/// 512 KB M95M04), and each PRO slot also carries a 32-byte header.
-/// Matches firmware FLIGHT_SLOT_SIZE_BYTES - FLIGHT_HEADER_SIZE_BYTES.
-int flightStorageBytes(int productType) =>
-    productType == 3 ? 65536 - 32 : 65536;
 
 class FlightController extends ChangeNotifier {
   late final BaseSerialService _serial;
@@ -78,9 +72,13 @@ class FlightController extends ChangeNotifier {
   int? configFastMaxS;
   int? configOdrSel;
   int? configLaunchConfirmSamples;
+  int? configReserveMin;
   double downloadProgress = 0.0;
 
-  int? productType;         // 2=STANDARD, 3=PRO; null=unknown
+  // 4 = unified storage firmware (2.2.0+). 2=STANDARD / 3=PRO = older
+  // firmware: identified and offered the update only — this Viewer can't
+  // read their flights or settings. null = unknown.
+  int? productType;
   int baroType = 1;         // 1=LPS22HB, 2=BMP581; defaults to LPS22HB until connected
 
   // True after a successful sleepForCharging() 'Z' command: the PIC is asleep
@@ -89,13 +87,13 @@ class FlightController extends ChangeNotifier {
   // command that can wake it, so the existing port-unplugged/reconnect flow
   // is what recovers from this state, not a dedicated "Reconnect" button.
   bool payloadSleeping = false;
-  bool get hasStorage => productType == 2 || productType == 3;
-  bool get isPro => productType == 3;
+  bool get hasStorage => productType == productUnified;
+  bool get isLegacy => productType == 2 || productType == 3;
 
-  // PRO only: flight directory (8 slots), refreshed on connect/erase/download.
-  List<(bool, int)> flightSlots = []; // (valid, totalCount) per slot, index 0-7
-  int? nextSlot;
-  int selectedSlot = 0;
+  // Payload memory ('G') and the flights found by walking the headers;
+  // refreshed on connect, after erase and after a firmware update.
+  StorageStatus? storage;
+  List<StoredFlight> flights = [];
 
   // ---- Field firmware update (UART bootloader, payload fw 2.1.0+) ----
   PayloadFirmwareInfo? payloadFw; // null = not asked yet, or pre-2.1.0 (no 'V' reply)
@@ -189,9 +187,9 @@ class FlightController extends ChangeNotifier {
     configFastMaxS = null;
     configOdrSel = null;
     configLaunchConfirmSamples = null;
-    flightSlots = [];
-    nextSlot = null;
-    selectedSlot = 0;
+    configReserveMin = null;
+    storage = null;
+    flights = [];
     flightData = null;
     flightStats = null;
     downloadProgress = 0.0;
@@ -208,14 +206,15 @@ class FlightController extends ChangeNotifier {
       configLpfSetting = null;
       configFastMaxS = null;
       configOdrSel = null;
+      configLaunchConfirmSamples = null;
+      configReserveMin = null;
       productType = null;
       baroType = 1;
       batteryAdcCounts = null;
       flightData = null;
       flightStats = null;
-      flightSlots = [];
-      nextSlot = null;
-      selectedSlot = 0;
+      storage = null;
+      flights = [];
       payloadSleeping = false;
       _resetFirmwareState();
       status = AppStatus.connected;
@@ -233,11 +232,15 @@ class FlightController extends ChangeNotifier {
     // interrupted update, or a stray 'U'). Check before reporting an error.
     if (productType == null && await _probeBootloader()) return;
     await _fetchFirmwareInfo();
-    await _fetchConfigOnConnect();
+    if (hasStorage) {
+      await _fetchConfigOnConnect();
+      await refreshStorage();
+    }
     await _fetchBatteryVoltage();
-    if (isPro) await fetchFlightDirectory();
     if (status != AppStatus.error) {
-      statusMessage = 'Connected to $selectedPort — payload arming re-enabled';
+      statusMessage = isLegacy
+          ? 'Connected to $selectedPort — payload firmware is too old for this Viewer; update it'
+          : 'Connected to $selectedPort — payload arming re-enabled';
       notifyListeners();
     }
     _scheduleBatteryPoll();
@@ -250,7 +253,7 @@ class FlightController extends ChangeNotifier {
 
   Future<void> _fetchProductType() async {
     final info = await _payload.getProductInfo();
-    if (info != null && (info.$1 == 2 || info.$1 == 3)) {
+    if (info != null && (info.$1 >= 2 && info.$1 <= productUnified)) {
       productType = info.$1;
       baroType = info.$2;
       lastIdentity = (info.$1, info.$2);
@@ -386,9 +389,11 @@ class FlightController extends ChangeNotifier {
     }
     status = AppStatus.connected;
     await _fetchFirmwareInfo();
-    await _fetchConfigOnConnect();
+    if (hasStorage) {
+      await _fetchConfigOnConnect();
+      await refreshStorage();
+    }
     await _fetchBatteryVoltage();
-    if (isPro) await fetchFlightDirectory();
     _scheduleBatteryPoll();
     if (status == AppStatus.error) return;
     if (payloadFw?.version == img.version) {
@@ -443,30 +448,54 @@ class FlightController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _applyConfig(PayloadConfig c) {
+    configThrMg = c.thrMg;
+    configLpfSetting = c.lpf;
+    configFastMaxS = c.fastMaxS;
+    configOdrSel = c.odrSel;
+    configLaunchConfirmSamples = c.launchConfirm;
+    configReserveMin = c.reserveMin;
+  }
+
+  /// Current settings, or null if not read yet.
+  PayloadConfig? get config {
+    final t = configThrMg, l = configLpfSetting, f = configFastMaxS,
+        o = configOdrSel, c = configLaunchConfirmSamples, r = configReserveMin;
+    if (t == null || l == null || f == null || o == null || c == null || r == null) {
+      return null;
+    }
+    return PayloadConfig(t, l, f, o, c, r);
+  }
+
   Future<void> _fetchConfigOnConnect() async {
     final val = await _payload.getConfig();
     if (val != null) {
-      configThrMg = val.$1;
-      configLpfSetting = val.$2;
-      configFastMaxS = val.$3;
-      configOdrSel = val.$4;
-      configLaunchConfirmSamples = val.$5;
+      _applyConfig(val);
       notifyListeners();
     } else {
       _error('Read failed — device not responding');
     }
   }
 
-  /// PRO only: refresh the 8-slot flight directory and pick a sensible
-  /// default slot (the most recently recorded flight, if any).
-  Future<void> fetchFlightDirectory() async {
-    final dir = await _payload.getFlightDirectory();
-    if (dir == null) return;
-    final (next, slots) = dir;
-    nextSlot = next;
-    flightSlots = slots;
-    final lastRecorded = (next - 1 + 8) % 8;
-    selectedSlot = slots[lastRecorded].$1 ? lastRecorded : 0;
+  /// Re-reads the payload's memory status and walks its flight headers.
+  Future<void> refreshStorage() async {
+    final st = await _payload.getStorageStatus();
+    if (st == null) {
+      _error('Memory status read failed');
+      return;
+    }
+    storage = st;
+    final list = await _payload.listFlights(st.flightCount);
+    if (list == null) {
+      flights = [];
+      _error('Flight list read failed');
+      return;
+    }
+    flights = list;
+    if (list.length < st.flightCount) {
+      _error('Payload memory reports ${st.flightCount} flights but only '
+          '${list.length} could be read');
+    }
     notifyListeners();
   }
 
@@ -507,9 +536,9 @@ class FlightController extends ChangeNotifier {
     configFastMaxS = null;
     configOdrSel = null;
     configLaunchConfirmSamples = null;
-    flightSlots = [];
-    nextSlot = null;
-    selectedSlot = 0;
+    configReserveMin = null;
+    storage = null;
+    flights = [];
     flightData = null;
     flightStats = null;
     downloadProgress = 0.0;
@@ -550,17 +579,11 @@ class FlightController extends ChangeNotifier {
     }
   }
 
-  void selectSlot(int slot) {
-    if (selectedSlot == slot) return;
-    selectedSlot = slot;
-    notifyListeners();
-  }
-
-  Future<void> downloadFlight() async {
-    _busy('Downloading flight data…');
+  Future<void> downloadFlight(StoredFlight f) async {
+    _busy('Downloading flight ${f.number}…');
     downloadProgress = 0.0;
     final data = await _payload.downloadFlight(
-      slot: isPro ? selectedSlot : null,
+      f,
       baroType: baroType,
       onProgress: (p) {
         downloadProgress = p;
@@ -580,49 +603,30 @@ class FlightController extends ChangeNotifier {
     _busy('Reading config…');
     final val = await _payload.getConfig();
     if (val != null) {
-      configThrMg = val.$1;
-      configLpfSetting = val.$2;
-      configFastMaxS = val.$3;
-      configOdrSel = val.$4;
-      configLaunchConfirmSamples = val.$5;
+      _applyConfig(val);
       _done('Config loaded');
     } else {
       _error('Config read failed');
     }
   }
 
-  Future<void> setConfig(int thrMg, int lpfSetting, int fastMaxS, int odrSel, int launchConfirmSamples) async {
+  Future<void> setConfig(int thrMg, int lpfSetting, int fastMaxS, int odrSel,
+      int launchConfirmSamples, {int? reserveMin}) async {
     if (liveActive) stopLive();
     await Future.delayed(const Duration(milliseconds: 50));
     _busy('Saving config…');
-    final ok = await _payload.setConfig(thrMg, lpfSetting, fastMaxS, odrSel, launchConfirmSamples);
+    final c = PayloadConfig(thrMg, lpfSetting, fastMaxS, odrSel,
+        launchConfirmSamples, reserveMin ?? configReserveMin ?? 5);
+    final ok = await _payload.setConfig(c);
     if (ok) {
-      configThrMg = thrMg;
-      configLpfSetting = lpfSetting;
-      configFastMaxS = fastMaxS;
-      configOdrSel = odrSel;
-      configLaunchConfirmSamples = launchConfirmSamples;
+      _applyConfig(c);
+      // The arm reserve (and so "can arm") depends on these settings.
+      final st = await _payload.getStorageStatus();
+      if (st != null) storage = st;
       _done('Config saved');
     } else {
       _error('Config save failed');
     }
-  }
-
-  /// Remaining slow recording capacity in minutes assuming the fast phase runs
-  /// to its configured maximum. Returns null if product type or config unknown.
-  int? get slowCapacityMinutes {
-    final pt = productType;
-    final fmax = configFastMaxS;
-    if (pt == null || fmax == null) return null;
-    final storageBytes = flightStorageBytes(pt);
-    const sampleBytes = 15;
-    const preLaunchBytes = 25 * sampleBytes;   // 25 samples at 50 Hz pre-launch
-    const fastHzTable = {0x02: 50.0, 0x03: 25.0, 0x04: 10.0};
-    final fastHz = fastHzTable[configOdrSel ?? 0x02] ?? 50.0;
-    final fastBytesMax = preLaunchBytes + (fmax * fastHz * sampleBytes).round();
-    if (fastBytesMax >= storageBytes) return 0;
-    final slowSamples = (storageBytes - fastBytesMax) ~/ sampleBytes;
-    return slowSamples ~/ 60;
   }
 
   String get defaultExportFileName {
@@ -645,8 +649,8 @@ class FlightController extends ChangeNotifier {
 
     final sb = StringBuffer();
     sb.writeln('# format_version=1');
-    if (data.metadata.slotIndex != null) {
-      sb.writeln('# flight_slot=${data.metadata.slotIndex! + 1}');
+    if (data.metadata.flightNumber != null) {
+      sb.writeln('# flight_number=${data.metadata.flightNumber}');
     }
     sb.writeln('# fast_period_ms=${data.metadata.fastPeriodMs}  slow_period_ms=${data.metadata.slowPeriodMs}  pre_launch_count=${data.metadata.preLaunchCount}  fast_count=${data.metadata.fastCount}  total_count=${data.metadata.totalCount}');
     sb.writeln('# baro_type=${data.metadata.baroType}');
@@ -895,12 +899,18 @@ class FlightController extends ChangeNotifier {
   Future<void> eraseStorage() async {
     _busy('Erasing storage…');
     final ok = await _payload.eraseStorage();
+    if (ok == null) {
+      _error('Erase failed — payload not responding');
+      return;
+    }
+    flightData = null;
+    flightStats = null;
+    await refreshStorage();
+    if (status == AppStatus.error) return;
     if (ok) {
-      flightData = null;
-      if (isPro) await fetchFlightDirectory();
-      _done('Storage erased');
+      _done('Payload memory erased (${(storage?.sizeBytes ?? 0) ~/ 1024} KB)');
     } else {
-      _error('Erase failed');
+      _error('Erase failed — no memory chip found on the payload');
     }
   }
 

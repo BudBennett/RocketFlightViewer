@@ -6,19 +6,27 @@ void main() {
   final pkg = FirmwarePackage.parse(
       File('assets/firmware/firmware.rfw').readAsStringSync(), 'built-in');
 
-  test('bundled package has all four hardware configs', () {
+  test('bundled package has one unified image per baro', () {
     expect(pkg.images.map((i) => (i.product, i.baro)).toSet(),
-        {(2, 1), (3, 1), (2, 2), (3, 2)});
+        {(productUnified, 1), (productUnified, 2)});
     for (final img in pkg.images) {
       expect(img.version, pkg.version);
       expect(img.devids, containsAll([0x303F, 0x3041]));
     }
   });
 
-  test('image selection by product / baro / DEVID', () {
-    expect(pkg.imageFor(2, 2, 0x3041)!.config, 'STANDARD_BMP581');
-    expect(pkg.imageFor(3, 1, 0x303F)!.config, 'PRO');
+  test('image selection by baro / DEVID; unified fits old STD and PRO', () {
+    expect(pkg.imageFor(productUnified, 2, 0x3041)!.config, 'BMP581');
+    expect(pkg.imageFor(2, 2, 0x3041)!.config, 'BMP581'); // old STANDARD board
+    expect(pkg.imageFor(3, 1, 0x303F)!.config, 'LPS22HB'); // old PRO board
     expect(pkg.imageFor(2, 1, 0x30A5), isNull); // -346 not in this package
+  });
+
+  test('unified image warns about the storage change only on old boards', () {
+    final img = pkg.imageFor(productUnified, 1, 0x3041)!;
+    expect(img.changesStorageFrom(2), isTrue);
+    expect(img.changesStorageFrom(3), isTrue);
+    expect(img.changesStorageFrom(productUnified), isFalse);
   });
 
   test('versions compare numerically', () {

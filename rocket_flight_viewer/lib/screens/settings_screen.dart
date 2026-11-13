@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../controllers/flight_controller.dart';
+import '../models/payload_storage.dart';
 import '../utils/theme_utils.dart';
 import '../widgets/firmware_widgets.dart';
 
@@ -28,22 +29,20 @@ const _odrLabels = {
   0x04: '10 Hz',
 };
 
-const _odrHz = {
-  0x02: 50.0,
-  0x03: 25.0,
-  0x04: 10.0,
-};
-
 /// Maximum allowed fast-phase duration in seconds: lesser of 255 (uint8 max)
-/// and the number of seconds that fills storage at the configured sample rate.
-int _maxFastMaxS(int? productType, int odrSel) {
-  if (productType == null) return 255;
-  final storageBytes = flightStorageBytes(productType);
-  const sampleBytes = 15;
-  final fastHz = _odrHz[odrSel] ?? 50.0;
-  final limit = (storageBytes / (fastHz * sampleBytes)).floor();
-  return limit < 255 ? limit : 255;
+/// and the longest fast phase whose arm reserve (with [reserveMin] minutes of
+/// slow phase) still fits in the payload's memory — anything longer could
+/// never arm. 255 while the memory size is unknown.
+int _maxFastMaxS(FlightController ctrl, int odrSel, int reserveMin) {
+  final size = ctrl.storage?.sizeBytes ?? 0;
+  if (size == 0) return 255;
+  final samples = (size - flightHeaderBytes) ~/ sampleBytes -
+      preLaunchSamples - reserveMin * 60;
+  final limit = samples ~/ fastRateHz(odrSel);
+  return limit < 5 ? 5 : (limit < 255 ? limit : 255);
 }
+
+String _kb(int b) => '${(b / 1024).toStringAsFixed(b < 10240 ? 1 : 0)} KB';
 
 class _SettingsScreenState extends State<SettingsScreen> {
   final _thrController = TextEditingController();
@@ -58,13 +57,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   int? _lastSyncedOdrSel;
   int _launchConfirm = 3; // default 3 samples
   int? _lastSyncedLaunchConfirm;
+  final _reserveController = TextEditingController();
+  bool _reserveChanged = false;
+  int? _lastSyncedReserve;
 
   @override
   void dispose() {
     _thrController.dispose();
     _fastMaxController.dispose();
+    _reserveController.dispose();
     super.dispose();
   }
+
+  int get _reserveMin => int.tryParse(_reserveController.text) ?? 5;
 
   @override
   Widget build(BuildContext context) {
@@ -109,6 +114,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _lastSyncedLaunchConfirm = ctrl.configLaunchConfirmSamples;
           _launchConfirm = ctrl.configLaunchConfirmSamples!.clamp(1, 5);
         }
+        if (ctrl.configReserveMin == null && _lastSyncedReserve != null) {
+          _lastSyncedReserve = null;
+          _reserveController.clear();
+          _reserveChanged = false;
+        } else if (ctrl.configReserveMin != null && ctrl.configReserveMin != _lastSyncedReserve) {
+          _lastSyncedReserve = ctrl.configReserveMin;
+          if (!_reserveChanged) _reserveController.text = ctrl.configReserveMin.toString();
+        }
+        // Settings need fw 2.2.0+ (7-byte 'C'/'S'); older firmware is
+        // identify-and-update only.
+        final canEdit = ctrl.hasStorage;
 
         return ListView(
           padding: const EdgeInsets.all(16),
@@ -146,10 +162,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         Expanded(
                           child: TextField(
                             controller: _thrController,
-                            enabled: ctrl.isConnected,
+                            enabled: canEdit,
                             keyboardType: TextInputType.number,
                             decoration: InputDecoration(
-                              hintText: ctrl.isConnected ? 'e.g. 2000' : 'Not connected',
+                              hintText: canEdit ? 'e.g. 2000' : 'Not connected',
                               suffixText: 'mg',
                               border: const OutlineInputBorder(),
                             ),
@@ -159,7 +175,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         const SizedBox(width: 8),
                         ElevatedButton(
                           onPressed: (_thrChanged &&
-                                  ctrl.isConnected &&
+                                  canEdit &&
                                   !ctrl.isBusy &&
                                   !ctrl.liveActive)
                               ? () async {
@@ -183,11 +199,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ],
                     ),
-                    if (!ctrl.isConnected)
+                    if (!canEdit)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
                         child: Text(
-                          'Connect to payload to read or update',
+                          ctrl.isLegacy
+                              ? 'Update the payload firmware (below) to read or change settings'
+                              : 'Connect to payload to read or update',
                           style: TextStyle(color: secondaryTextColor(context), fontSize: 12),
                         ),
                       )
@@ -215,7 +233,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         value: i,
                         child: Text(_lpfLabels[i]),
                       )),
-                      onChanged: (ctrl.isConnected && !ctrl.isBusy && !ctrl.liveActive)
+                      onChanged: (canEdit && !ctrl.isBusy && !ctrl.liveActive)
                           ? (v) {
                               if (v != null) {
                                 setState(() => _lpfSetting = v);
@@ -246,7 +264,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         value: e.key,
                         child: Text(e.value),
                       )).toList(),
-                      onChanged: (ctrl.isConnected && !ctrl.isBusy && !ctrl.liveActive)
+                      onChanged: (canEdit && !ctrl.isBusy && !ctrl.liveActive)
                           ? (v) {
                               if (v != null) {
                                 setState(() => _odrSel = v);
@@ -281,10 +299,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           width: 120,
                           child: TextField(
                             controller: _fastMaxController,
-                            enabled: ctrl.isConnected,
+                            enabled: canEdit,
                             keyboardType: TextInputType.number,
                             decoration: InputDecoration(
-                              hintText: ctrl.isConnected ? 'e.g. 30' : 'Not connected',
+                              hintText: canEdit ? 'e.g. 30' : 'Not connected',
                               suffixText: 's',
                               border: const OutlineInputBorder(),
                             ),
@@ -294,12 +312,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         const SizedBox(width: 8),
                         ElevatedButton(
                           onPressed: (_fastMaxChanged &&
-                                  ctrl.isConnected &&
+                                  canEdit &&
                                   !ctrl.isBusy &&
                                   !ctrl.liveActive)
                               ? () async {
                                   final val = int.tryParse(_fastMaxController.text);
-                                  final maxS = _maxFastMaxS(ctrl.productType, _odrSel);
+                                  final maxS = _maxFastMaxS(ctrl, _odrSel, _reserveMin);
                                   if (val != null && val >= 5 && val <= maxS) {
                                     await ctrl.setConfig(
                                       int.tryParse(_thrController.text) ?? ctrl.configThrMg ?? 2000,
@@ -318,42 +336,114 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const SizedBox(height: 6),
                     Builder(builder: (context) {
-                      final enteredVal = int.tryParse(_fastMaxController.text);
-                      final fastMax = enteredVal ?? ctrl.configFastMaxS;
-                      final pt = ctrl.productType;
-                      final maxS = _maxFastMaxS(pt, _odrSel);
-                      if (fastMax == null || pt == null) {
-                        return Text(
-                          'Range: 5–$maxS s. Connect to see capacity estimate.',
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: secondaryTextColor(context)),
-                        );
-                      }
-                      final storageBytes = flightStorageBytes(pt);
-                      const sampleBytes = 15;
-                      final fastHz = _odrHz[_odrSel] ?? 50.0;
-                      final fastBytesMax = (fastMax * fastHz * sampleBytes).round();
-                      final fastSamples = (fastMax * fastHz).round();
+                      final fastMax = int.tryParse(_fastMaxController.text) ?? ctrl.configFastMaxS;
+                      final maxS = _maxFastMaxS(ctrl, _odrSel, _reserveMin);
                       final hzLabel = _odrLabels[_odrSel] ?? '50 Hz';
+                      final style = Theme.of(context).textTheme.bodySmall;
+                      if (fastMax == null) {
+                        return Text('Range: 5–$maxS s.',
+                            style: style?.copyWith(color: secondaryTextColor(context)));
+                      }
                       if (fastMax > maxS) {
                         return Text(
-                          'Max allowed: $maxS s at $hzLabel — enter $maxS or less.',
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Colors.orange),
+                          'Max allowed: $maxS s at $hzLabel (with a $_reserveMin min reserve, '
+                          'more would not fit in the payload memory).',
+                          style: style?.copyWith(color: Colors.orange),
                         );
                       }
-                      if (fastBytesMax >= storageBytes) {
-                        return Text(
-                          '$fastMax s at $hzLabel fills storage — no slow phase capacity.',
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Colors.orange),
-                        );
-                      }
-                      const preLaunchBytes = 25 * sampleBytes; // pre-launch ring buffer
-                      final slowBytes = storageBytes - preLaunchBytes - fastBytesMax;
-                      final slowSamples = slowBytes > 0 ? slowBytes ~/ sampleBytes : 0;
-                      final slowMin = slowSamples ~/ 60;
                       return Text(
-                        'Up to $fastSamples fast samples ($fastMax s at $hzLabel). '
-                        'At least $slowMin min slow recording remaining.',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: secondaryTextColor(context)),
+                        'Up to ${fastMax * fastRateHz(_odrSel)} fast samples ($fastMax s at $hzLabel).',
+                        style: style?.copyWith(color: secondaryTextColor(context)),
+                      );
+                    }),
+                    const SizedBox(height: 16),
+                    Text('Arm Reserve',
+                        style: Theme.of(context).textTheme.labelLarge),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Minutes of slow (1 Hz) recording that must fit, on top of the fast '
+                      'phase maximum, before the payload will arm. Flights are kept until '
+                      'you erase, so this sets when the payload says it\'s full. Range 1–60 min.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: secondaryTextColor(context)),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 120,
+                          child: TextField(
+                            controller: _reserveController,
+                            enabled: canEdit,
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(
+                              hintText: canEdit ? 'e.g. 5' : 'Not connected',
+                              suffixText: 'min',
+                              border: const OutlineInputBorder(),
+                            ),
+                            onChanged: (_) => setState(() => _reserveChanged = true),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          onPressed: (_reserveChanged &&
+                                  canEdit &&
+                                  !ctrl.isBusy &&
+                                  !ctrl.liveActive)
+                              ? () async {
+                                  final val = int.tryParse(_reserveController.text);
+                                  final fastMax = int.tryParse(_fastMaxController.text) ?? ctrl.configFastMaxS ?? 30;
+                                  if (val != null && val >= 1 && val <= 60 &&
+                                      fastMax <= _maxFastMaxS(ctrl, _odrSel, val)) {
+                                    await ctrl.setConfig(
+                                      int.tryParse(_thrController.text) ?? ctrl.configThrMg ?? 2000,
+                                      _lpfSetting,
+                                      fastMax,
+                                      _odrSel,
+                                      _launchConfirm,
+                                      reserveMin: val,
+                                    );
+                                    setState(() => _reserveChanged = false);
+                                  }
+                                }
+                              : null,
+                          child: const Text('Update'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Builder(builder: (context) {
+                      final style = Theme.of(context).textTheme.bodySmall;
+                      final st = ctrl.storage;
+                      final fastMax = int.tryParse(_fastMaxController.text) ?? ctrl.configFastMaxS;
+                      final r = int.tryParse(_reserveController.text);
+                      if (fastMax == null || r == null || st == null) {
+                        return const SizedBox.shrink();
+                      }
+                      if (r < 1 || r > 60) {
+                        return Text('Enter 1–60 minutes.',
+                            style: style?.copyWith(color: Colors.orange));
+                      }
+                      final reserve = armReserveBytes(fastMax, _odrSel, r);
+                      if (!st.known) {
+                        return Text('Reserve: ${_kb(reserve)} per flight. '
+                            'Memory size unknown until the payload is erased.',
+                            style: style?.copyWith(color: secondaryTextColor(context)));
+                      }
+                      if (reserve > st.sizeBytes) {
+                        return Text(
+                          'Reserve ${_kb(reserve)} is larger than the payload memory '
+                          '(${_kb(st.sizeBytes)}) — lower it or the fast phase maximum.',
+                          style: style?.copyWith(color: Colors.orange),
+                        );
+                      }
+                      final more = st.freeBytes ~/ reserve;
+                      return Text(
+                        'Reserve: ${_kb(reserve)} per flight. Memory ${_kb(st.sizeBytes)}, '
+                        '${_kb(st.freeBytes)} free — room for at least $more more '
+                        'flight${more == 1 ? '' : 's'} (typical flights use much less).',
+                        style: style?.copyWith(
+                            color: more == 0 ? Colors.orange : secondaryTextColor(context)),
                       );
                     }),
                     const SizedBox(height: 16),
@@ -375,7 +465,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         DropdownMenuItem(value: 4, child: Text('4 samples')),
                         DropdownMenuItem(value: 5, child: Text('5 samples — most robust')),
                       ],
-                      onChanged: (ctrl.isConnected && !ctrl.isBusy && !ctrl.liveActive)
+                      onChanged: (canEdit && !ctrl.isBusy && !ctrl.liveActive)
                           ? (v) {
                               if (v != null) {
                                 setState(() => _launchConfirm = v);
@@ -399,14 +489,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         icon: const Icon(Icons.restart_alt, size: 16),
                         label: const Text('Reset to Defaults'),
                         style: TextButton.styleFrom(foregroundColor: secondaryTextColor(context)),
-                        onPressed: (ctrl.isConnected && !ctrl.isBusy && !ctrl.liveActive)
+                        onPressed: (canEdit && !ctrl.isBusy && !ctrl.liveActive)
                             ? () async {
                                 const defaultThr = 2000;
                                 const defaultLpf = 1;
                                 const defaultFastMax = 30;
                                 const defaultOdrSel = 0x02;
                                 const defaultLaunchConfirm = 3;
-                                await ctrl.setConfig(defaultThr, defaultLpf, defaultFastMax, defaultOdrSel, defaultLaunchConfirm);
+                                const defaultReserve = 5;
+                                await ctrl.setConfig(defaultThr, defaultLpf, defaultFastMax, defaultOdrSel, defaultLaunchConfirm,
+                                    reserveMin: defaultReserve);
                                 setState(() {
                                   _thrController.text = defaultThr.toString();
                                   _thrChanged = false;
@@ -415,6 +507,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   _fastMaxChanged = false;
                                   _odrSel = defaultOdrSel;
                                   _launchConfirm = defaultLaunchConfirm;
+                                  _reserveController.text = defaultReserve.toString();
+                                  _reserveChanged = false;
                                 });
                               }
                             : null,

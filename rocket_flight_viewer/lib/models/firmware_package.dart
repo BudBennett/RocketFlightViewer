@@ -57,6 +57,10 @@ class BootloaderInfo {
 
 String productName(int product) =>
     product == 2 ? 'Standard' : product == 3 ? 'PRO' : 'product $product';
+
+/// Product 4 = unified storage firmware (2.2.0+): one image per baro, EEPROM
+/// size detected on the payload. 2/3 = the old STANDARD/PRO builds.
+const int productUnified = 4;
 String baroName(int baro) =>
     baro == 1 ? 'LPS22HB' : baro == 2 ? 'BMP581' : 'baro $baro';
 
@@ -64,7 +68,7 @@ String baroName(int baro) =>
 /// Bootloader/make_rfw.py from build.ps1's manifest.json + app.hex).
 class FirmwareImage {
   final String config;
-  final int product; // 2=STANDARD, 3=PRO
+  final int product; // 4=unified (2.2.0+); 2=STANDARD, 3=PRO (older)
   final int baro; // 1=LPS22HB, 2=BMP581
   final FwVersion version;
   final List<int> devids;
@@ -85,10 +89,21 @@ class FirmwareImage {
     required this.words,
   });
 
-  String get description => '${productName(product)} / ${baroName(baro)}';
+  String get description => product >= productUnified
+      ? baroName(baro)
+      : '${productName(product)} / ${baroName(baro)}';
 
+  /// A unified image fits any payload with the same baro (STANDARD and PRO
+  /// only differed in EEPROM size). Older images need an exact product match.
   bool matches(int product, int baro, int devid) =>
-      this.product == product && this.baro == baro && devids.contains(devid);
+      (this.product >= productUnified || this.product == product) &&
+      this.baro == baro &&
+      devids.contains(devid);
+
+  /// Installing this on [payloadProduct] changes the storage layout: flights
+  /// already on the payload become unreadable and it must be erased.
+  bool changesStorageFrom(int payloadProduct) =>
+      product >= productUnified && payloadProduct < productUnified;
 
   factory FirmwareImage.fromJson(Map<String, dynamic> j) {
     int hex(dynamic v) => v is int ? v : int.parse((v as String).replaceFirst(RegExp('^0[xX]'), ''), radix: 16);

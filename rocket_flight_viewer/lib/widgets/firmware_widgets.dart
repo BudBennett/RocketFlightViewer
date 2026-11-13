@@ -18,6 +18,22 @@ const _keepConnected =
     'Recorded flights and payload settings are kept, but downloading any '
     'flights you want first is a good idea.';
 
+const _storageChange =
+    'Takes about 10 seconds. Keep the USB cable connected until it finishes.\n\n'
+    'This update changes how flights are stored. Flights now on the payload '
+    'can\'t be read afterwards, and the payload must be erased (Erase button) '
+    'before it will arm. Download any flights you want to keep first, using '
+    'the Viewer version you used before this one.';
+
+/// Update note for installing [img] on the connected payload.
+String _updateNote(FlightController ctrl, FirmwareImage img) {
+  final pt = ctrl.productType;
+  return pt != null && img.changesStorageFrom(pt) ? _storageChange : _keepConnected;
+}
+
+bool _needsConfirm(FlightController ctrl, FirmwareImage img) =>
+    _updateNote(ctrl, img) == _storageChange;
+
 /// Asks for confirmation, then installs [img]. Used by the Settings card.
 Future<void> confirmAndUpdate(
   BuildContext context,
@@ -35,7 +51,7 @@ Future<void> confirmAndUpdate(
     builder: (c) => AlertDialog(
       title: Text('$verb payload firmware?'),
       content: Text(
-        '${cur ?? '?'} → ${img.version}  (${img.description})\n\n$_keepConnected',
+        '${cur ?? '?'} → ${img.version}  (${img.description})\n\n${_updateNote(ctrl, img)}',
       ),
       actions: [
         TextButton(
@@ -81,11 +97,9 @@ Future<void> showRecoveryDialog(
     return;
   }
   final last = ctrl.lastIdentity;
-  FirmwareImage? pick = last == null
-      ? null
-      : images
-            .where((i) => i.product == last.$1 && i.baro == last.$2)
-            .firstOrNull;
+  bool isLast(FirmwareImage i) =>
+      last != null && i.matches(last.$1, last.$2, bl.devid);
+  FirmwareImage? pick = images.where(isLast).firstOrNull;
   final chosen = await showDialog<FirmwareImage>(
     context: context,
     builder: (c) => StatefulBuilder(
@@ -113,7 +127,7 @@ Future<void> showRecoveryDialog(
                         title: Text(img.description),
                         subtitle: Text(
                           'Firmware ${img.version}'
-                          '${last != null && img.product == last.$1 && img.baro == last.$2 ? ' — last connected payload' : ''}',
+                          '${isLast(img) ? ' — last connected payload' : ''}',
                         ),
                       ),
                   ],
@@ -184,14 +198,16 @@ class FirmwareBanner extends StatelessWidget {
         icon: Icons.system_update,
         text:
             'Payload firmware ${img.version} is available (payload has ${ctrl.payloadFw!.version}). '
-            '$_keepConnected',
+            '${_needsConfirm(ctrl, img) ? 'This payload\'s firmware is too old for this Viewer to read its flights.' : _keepConnected}',
         actions: [
           TextButton(
             onPressed: ctrl.dismissUpdateBanner,
             child: const Text('Later'),
           ),
           FilledButton(
-            onPressed: () => ctrl.updateFirmware(img),
+            onPressed: () => _needsConfirm(ctrl, img)
+                ? confirmAndUpdate(context, ctrl, img)
+                : ctrl.updateFirmware(img),
             child: const Text('Update now'),
           ),
         ],

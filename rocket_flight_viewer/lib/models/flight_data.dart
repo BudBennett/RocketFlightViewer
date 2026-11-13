@@ -9,7 +9,7 @@ class FlightMetadata {
   final int groundRawPress;       // baro pressure snapshot at arm time; 0 = not available
   final int groundRawTemp;        // baro temperature snapshot at arm time; 0 = not available
   final double actualFastPeriodMs; // 0.0 = not available (no correction data)
-  final int? slotIndex;            // PRO only: 0-7 flight slot this data was downloaded from
+  final int? flightNumber;         // 1-based position in payload memory at download; null = from CSV
   final int baroType;               // 1=LPS22HB, 2=BMP581; defaults to LPS22HB for files predating this field
 
   const FlightMetadata({
@@ -21,7 +21,7 @@ class FlightMetadata {
     this.groundRawPress = 0,
     this.groundRawTemp = 0,
     this.actualFastPeriodMs = 0.0,
-    this.slotIndex,
+    this.flightNumber,
     this.baroType = 1,
   });
 }
