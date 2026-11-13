@@ -38,7 +38,7 @@ const _odrHz = {
 /// and the number of seconds that fills storage at the configured sample rate.
 int _maxFastMaxS(int? productType, int odrSel) {
   if (productType == null) return 255;
-  final storageBytes = productType == 3 ? 131072 : 65536;
+  final storageBytes = flightStorageBytes(productType);
   const sampleBytes = 15;
   final fastHz = _odrHz[odrSel] ?? 50.0;
   final limit = (storageBytes / (fastHz * sampleBytes)).floor();
@@ -328,7 +328,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: Theme.of(context).textTheme.bodySmall?.copyWith(color: secondaryTextColor(context)),
                         );
                       }
-                      final storageBytes = pt == 3 ? 131072 : 65536;
+                      final storageBytes = flightStorageBytes(pt);
                       const sampleBytes = 15;
                       final fastHz = _odrHz[_odrSel] ?? 50.0;
                       final fastBytesMax = (fastMax * fastHz * sampleBytes).round();
@@ -346,7 +346,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Colors.orange),
                         );
                       }
-                      final slowSamples = (storageBytes - fastBytesMax) ~/ sampleBytes;
+                      const preLaunchBytes = 25 * sampleBytes; // pre-launch ring buffer
+                      final slowBytes = storageBytes - preLaunchBytes - fastBytesMax;
+                      final slowSamples = slowBytes > 0 ? slowBytes ~/ sampleBytes : 0;
                       final slowMin = slowSamples ~/ 60;
                       return Text(
                         'Up to $fastSamples fast samples ($fastMax s at $hzLabel). '

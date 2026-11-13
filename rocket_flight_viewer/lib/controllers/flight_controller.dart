@@ -22,6 +22,13 @@ import '../services/payload_service.dart';
 
 enum AppStatus { disconnected, connected, busy, error }
 
+/// Bytes available for samples in one flight's storage. Both variants use
+/// 64 KB per flight (STANDARD: whole EEPROM; PRO: one of 8 slots in the
+/// 512 KB M95M04), and each PRO slot also carries a 32-byte header.
+/// Matches firmware FLIGHT_SLOT_SIZE_BYTES - FLIGHT_HEADER_SIZE_BYTES.
+int flightStorageBytes(int productType) =>
+    productType == 3 ? 65536 - 32 : 65536;
+
 class FlightController extends ChangeNotifier {
   late final BaseSerialService _serial;
   late final _payload = PayloadService(_serial);
@@ -607,8 +614,7 @@ class FlightController extends ChangeNotifier {
     final pt = productType;
     final fmax = configFastMaxS;
     if (pt == null || fmax == null) return null;
-    // Both variants use 64KB flight slots; PRO slots also carry a 32-byte header.
-    final storageBytes = pt == 3 ? 65536 - 32 : 65536;
+    final storageBytes = flightStorageBytes(pt);
     const sampleBytes = 15;
     const preLaunchBytes = 25 * sampleBytes;   // 25 samples at 50 Hz pre-launch
     const fastHzTable = {0x02: 50.0, 0x03: 25.0, 0x04: 10.0};
