@@ -63,12 +63,14 @@ class FlightController extends ChangeNotifier {
     await p.setStringList(_savedFlightsKey, _savedFlights.toList());
   }
 
-  /// Default CSV name for a flight: download date/time + flight number.
+  /// Default CSV name for a flight, e.g. flight_20261113_flight#3.csv. The
+  /// payload has no clock, so the date is the download date (normally the
+  /// flying day); no time of day — it would only be the download time.
   String defaultFileNameFor(int flightNumber) {
     final now = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     return 'flight_${now.year}${two(now.month)}${two(now.day)}'
-        '_${two(now.hour)}${two(now.minute)}_$flightNumber.csv';
+        '_flight#$flightNumber.csv';
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
