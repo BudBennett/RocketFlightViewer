@@ -45,7 +45,30 @@ class FlightController extends ChangeNotifier {
     final tm = p.getString('themeMode') ?? 'dark';
     themeMode = tm == 'light' ? ThemeMode.light : tm == 'system' ? ThemeMode.system : ThemeMode.dark;
     useImperial = p.getBool('useImperial') ?? true;
+    _savedFlights = (p.getStringList(_savedFlightsKey) ?? const []).toSet();
     notifyListeners();
+  }
+
+  // Flights saved to a file on this computer, by StoredFlight.fingerprint.
+  // Per computer by design: another PC shows them as unsaved again.
+  static const _savedFlightsKey = 'savedFlightFingerprints';
+  Set<String> _savedFlights = {};
+
+  bool isFlightSaved(StoredFlight f) => _savedFlights.contains(f.fingerprint);
+
+  Future<void> _markSaved(String? fingerprint) async {
+    if (fingerprint == null || !_savedFlights.add(fingerprint)) return;
+    notifyListeners();
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList(_savedFlightsKey, _savedFlights.toList());
+  }
+
+  /// Default CSV name for a flight: download date/time + flight number.
+  String defaultFileNameFor(int flightNumber) {
+    final now = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return 'flight_${now.year}${two(now.month)}${two(now.day)}'
+        '_${two(now.hour)}${two(now.minute)}_$flightNumber.csv';
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
@@ -630,6 +653,8 @@ class FlightController extends ChangeNotifier {
   }
 
   String get defaultExportFileName {
+    final n = flightData?.metadata.flightNumber;
+    if (n != null) return defaultFileNameFor(n);
     final now = DateTime.now();
     final stamp =
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}'
@@ -644,7 +669,107 @@ class FlightController extends ChangeNotifier {
     // Android export is near-instant (write to temp + share sheet); skip the
     // busy state so the tree doesn't swap to the spinner and back mid-animation.
     if (!Platform.isAndroid) _busy('Preparing CSV…');
+    final csv = csvText(data);
 
+    if (Platform.isAndroid) {
+      try {
+        final path = await _saveAndroid(fileName, csv);
+        if (path != null) {
+          await _markSaved(data.metadata.fingerprint);
+          _done('CSV saved');
+        } else {
+          _done('Export cancelled');
+        }
+      } catch (e) {
+        _error('Save failed: $e');
+      }
+    } else {
+      final path = await FilePicker.saveFile(
+        dialogTitle: 'Save flight data',
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+      );
+      if (path != null) {
+        await File(path).writeAsString(csv);
+        await _markSaved(data.metadata.fingerprint);
+        _done('CSV saved');
+      } else {
+        _done('Export cancelled');
+      }
+    }
+  }
+
+  Future<String?> _saveAndroid(String fileName, String csv) {
+    final bytes = Uint8List.fromList(utf8.encode(csv));
+    final baseName = fileName.toLowerCase().endsWith('.csv')
+        ? fileName.substring(0, fileName.length - 4)
+        : fileName;
+    return FileSaver.instance.saveAs(
+        name: baseName, bytes: bytes, fileExtension: 'csv', mimeType: MimeType.csv);
+  }
+
+  /// Desktop: ask for the folder Download All writes into (null = cancelled).
+  Future<String?> pickSaveFolder() =>
+      FilePicker.getDirectoryPath(dialogTitle: 'Choose a folder for the flight files');
+
+  /// Download All: downloads each (flight, file name) and saves it as CSV —
+  /// into [folder] on desktop (an existing file is never overwritten: a
+  /// " (2)" etc. suffix is added), or via the system save dialog on Android.
+  /// Returns the number of flights saved.
+  Future<int> downloadAndSaveFlights(
+      List<(StoredFlight, String)> items, String? folder) async {
+    if (liveActive) stopLive();
+    final totalBytes = items.fold<int>(0, (a, e) => a + e.$1.totalCount * sampleBytes);
+    var doneBytes = 0;
+    var saved = 0;
+    downloadProgress = 0.0;
+    for (final (f, name) in items) {
+      _busy('Downloading flight ${f.number} (${saved + 1} of ${items.length})…');
+      final bytes = f.totalCount * sampleBytes;
+      final data = await _payload.downloadFlight(f, baroType: baroType,
+          onProgress: (p) {
+        downloadProgress = totalBytes == 0 ? 1 : (doneBytes + p * bytes) / totalBytes;
+        notifyListeners();
+      });
+      doneBytes += bytes;
+      if (data == null) {
+        _error('Download of flight ${f.number} failed — $saved of ${items.length} saved');
+        return saved;
+      }
+      final csv = csvText(data);
+      try {
+        if (Platform.isAndroid) {
+          if (await _saveAndroid(name, csv) == null) continue; // user skipped it
+        } else {
+          await File(_uniquePath(folder!, name)).writeAsString(csv);
+        }
+      } catch (e) {
+        _error('Saving flight ${f.number} failed: $e — $saved of ${items.length} saved');
+        return saved;
+      }
+      await _markSaved(f.fingerprint);
+      saved++;
+    }
+    downloadProgress = 0.0;
+    _done('Saved $saved flight${saved == 1 ? '' : 's'}'
+        '${folder != null ? ' to $folder' : ''}');
+    return saved;
+  }
+
+  static String _uniquePath(String folder, String name) {
+    final dot = name.lastIndexOf('.');
+    final stem = dot > 0 ? name.substring(0, dot) : name;
+    final ext = dot > 0 ? name.substring(dot) : '';
+    var path = '$folder${Platform.pathSeparator}$name';
+    for (var i = 2; File(path).existsSync(); i++) {
+      path = '$folder${Platform.pathSeparator}$stem ($i)$ext';
+    }
+    return path;
+  }
+
+  /// CSV text for one flight (same format for single save and Download All).
+  String csvText(FlightData data) {
     final groundRawPress = data.groundRawPress;
 
     final sb = StringBuffer();
@@ -679,38 +804,7 @@ class FlightController extends ChangeNotifier {
       final gz = (s.gyroZ * FlightSample.gyroScaleDps).toStringAsFixed(2);
       sb.writeln('${s.timeSec.toStringAsFixed(3)},${s.rawPress},$altM,${s.accelX},${s.accelY},${s.accelZ},${s.accelMagG.toStringAsFixed(4)},$gx,$gy,$gz');
     }
-
-    if (Platform.isAndroid) {
-      try {
-        final bytes = Uint8List.fromList(utf8.encode(sb.toString()));
-        final baseName = fileName.endsWith('.csv')
-            ? fileName.substring(0, fileName.length - 4)
-            : fileName;
-        final path = await FileSaver.instance.saveAs(
-            name: baseName, bytes: bytes, fileExtension: 'csv',
-            mimeType: MimeType.csv);
-        if (path != null) {
-          _done('CSV saved');
-        } else {
-          _done('Export cancelled');
-        }
-      } catch (e) {
-        _error('Save failed: $e');
-      }
-    } else {
-      final path = await FilePicker.saveFile(
-        dialogTitle: 'Save flight data',
-        fileName: fileName,
-        type: FileType.custom,
-        allowedExtensions: ['csv'],
-      );
-      if (path != null) {
-        await File(path).writeAsString(sb.toString());
-        _done('CSV saved');
-      } else {
-        _done('Export cancelled');
-      }
-    }
+    return sb.toString();
   }
 
   (FlightData, FlightStats, String, bool) _parseCsvContent(String content, String fileName) {

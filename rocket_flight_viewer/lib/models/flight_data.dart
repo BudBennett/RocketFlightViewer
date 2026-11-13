@@ -10,6 +10,7 @@ class FlightMetadata {
   final int groundRawTemp;        // baro temperature snapshot at arm time; 0 = not available
   final double actualFastPeriodMs; // 0.0 = not available (no correction data)
   final int? flightNumber;         // 1-based position in payload memory at download; null = from CSV
+  final String? fingerprint;       // StoredFlight.fingerprint at download — "already saved" tracking
   final int baroType;               // 1=LPS22HB, 2=BMP581; defaults to LPS22HB for files predating this field
 
   const FlightMetadata({
@@ -22,6 +23,7 @@ class FlightMetadata {
     this.groundRawTemp = 0,
     this.actualFastPeriodMs = 0.0,
     this.flightNumber,
+    this.fingerprint,
     this.baroType = 1,
   });
 }

@@ -7,6 +7,7 @@ import '../widgets/live_widget.dart';
 import '../widgets/stats_widget.dart';
 import '../widgets/monitor_widget.dart';
 import '../widgets/firmware_widgets.dart';
+import '../widgets/download_all_dialog.dart';
 import 'settings_screen.dart';
 import 'history_screen.dart';
 
@@ -307,6 +308,13 @@ class _FlightDataActionRow extends StatelessWidget {
           if (ctrl.hasStorage) _DownloadButton(ctrl: ctrl, disabled: disableNonLive),
           if (ctrl.hasStorage)
             _ActionButton(
+              label: 'Download All',
+              icon: Icons.download_for_offline_outlined,
+              busy: disableNonLive || ctrl.flights.isEmpty,
+              onPressed: () => showDownloadAll(context, ctrl),
+            ),
+          if (ctrl.hasStorage)
+            _ActionButton(
               label: 'Erase',
               icon: Icons.delete_forever,
               busy: disableNonLive,
@@ -392,7 +400,7 @@ class _MemoryStatus extends StatelessWidget {
         st.canArm
             ? text
             : '$text — FULL: needs ${kb(st.reserveBytes)} to arm. '
-                'Download and erase, or shorten Descent Recording Time in Settings.',
+                'Download and erase, or shorten Max Descent Recording Time in Settings.',
         style: st.canArm ? small : small?.copyWith(color: Colors.orange),
       ),
     );

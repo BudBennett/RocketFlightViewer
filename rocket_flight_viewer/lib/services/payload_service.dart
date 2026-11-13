@@ -149,6 +149,7 @@ class PayloadService {
       groundRawTemp: f.groundRawTemp,
       actualFastPeriodMs: actualFastPeriodMs,
       flightNumber: f.number,
+      fingerprint: f.fingerprint,
       baroType: baroType,
     );
 

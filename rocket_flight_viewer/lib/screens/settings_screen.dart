@@ -357,7 +357,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       );
                     }),
                     const SizedBox(height: 16),
-                    Text('Descent Recording Time',
+                    Text('Max Descent Recording Time',
                         style: Theme.of(context).textTheme.labelLarge),
                     const SizedBox(height: 4),
                     Text(
