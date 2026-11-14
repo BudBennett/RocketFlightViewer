@@ -7,7 +7,7 @@ import '../widgets/live_widget.dart';
 import '../widgets/stats_widget.dart';
 import '../widgets/monitor_widget.dart';
 import '../widgets/firmware_widgets.dart';
-import '../widgets/download_all_dialog.dart';
+import '../widgets/save_flights_dialog.dart';
 import 'settings_screen.dart';
 import 'history_screen.dart';
 
@@ -174,7 +174,14 @@ class _FlightDataTabState extends State<_FlightDataTab> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _AndroidSaveRow(ctrl: ctrl),
+              _FlightTabs(ctrl: ctrl),
+              const SizedBox(height: 8),
+              _AndroidSaveRow(
+                key: ValueKey(ctrl.flightData!.metadata.fingerprint ?? ctrl.viewIndex),
+                ctrl: ctrl,
+              ),
+              const SizedBox(height: 8),
+              _SaveFlightsButton(ctrl: ctrl),
               if (ctrl.flightStats != null) ...[
                 const SizedBox(height: 12),
                 StatsWidget(
@@ -188,14 +195,22 @@ class _FlightDataTabState extends State<_FlightDataTab> {
 
       return Column(
         children: [
+          _FlightTabs(ctrl: ctrl),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                icon: const Icon(Icons.save_alt, size: 16),
-                label: Text(_saveFlightDataLabel(ctrl)),
-                onPressed: () => _saveFlightData(context, ctrl),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.save_alt, size: 16),
+                    label: Text(_saveFlightDataLabel(ctrl)),
+                    onPressed: () => _saveFlightData(context, ctrl),
+                  ),
+                  _SaveFlightsButton(ctrl: ctrl),
+                ],
               ),
             ),
           ),
@@ -253,7 +268,7 @@ class _FlightDataTabState extends State<_FlightDataTab> {
             : ctrl.isConnected && ctrl.hasStorage && ctrl.flights.isEmpty
             ? 'No flights stored on the payload'
             : ctrl.isConnected
-            ? 'Press Download Data to retrieve flight data'
+            ? 'Press Download Flights to read the flights from the payload'
             : Platform.isAndroid
                 ? 'Connect a USB device and tap Connect'
                 : 'Select a serial port and connect',
@@ -305,13 +320,14 @@ class _FlightDataActionRow extends StatelessWidget {
         spacing: 8,
         runSpacing: 4,
         children: [
-          if (ctrl.hasStorage) _DownloadButton(ctrl: ctrl, disabled: disableNonLive),
           if (ctrl.hasStorage)
             _ActionButton(
-              label: 'Download All',
-              icon: Icons.download_for_offline_outlined,
+              label: ctrl.flights.isEmpty
+                  ? 'Download Flights'
+                  : 'Download Flights (${ctrl.flights.length})',
+              icon: Icons.download,
               busy: disableNonLive || ctrl.flights.isEmpty,
-              onPressed: () => showDownloadAll(context, ctrl),
+              onPressed: () => ctrl.downloadAllFlights(),
             ),
           if (ctrl.hasStorage)
             _ActionButton(
@@ -324,11 +340,20 @@ class _FlightDataActionRow extends StatelessWidget {
                   context: context,
                   builder: (_) => AlertDialog(
                     title: const Text('Erase payload memory?'),
-                    content: Text(ctrl.flights.isEmpty
-                        ? 'This clears the payload memory and checks its size.'
-                        : 'This will permanently delete all ${ctrl.flights.length} '
-                            'flight${ctrl.flights.length == 1 ? '' : 's'} on the payload. '
-                            'Flight numbering restarts at 1.'),
+                    content: Text(() {
+                      final all = ctrl.flights;
+                      if (all.isEmpty) {
+                        return 'This clears the payload memory and checks its size.';
+                      }
+                      final unsaved = [
+                        for (final f in all)
+                          if (!ctrl.isFlightSaved(f)) 'Flight ${f.number}',
+                      ];
+                      return 'This permanently deletes all ${all.length} '
+                          'flight${all.length == 1 ? '' : 's'} on the payload. '
+                          'Flight numbering restarts at 1.\n\n'
+                          '${unsaved.isEmpty ? 'All of them are saved on this computer.' : 'Not saved on this computer — these will be lost: ${unsaved.join(', ')}.'}';
+                    }()),
                     actions: [
                       TextButton(
                         onPressed: () => Navigator.pop(context, false),
@@ -408,44 +433,59 @@ class _MemoryStatus extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// Download button — picker menu listing the flights in payload memory
+// Flight tabs (downloaded flights) + save buttons, above the chart/stats
 // ---------------------------------------------------------------------------
 
-class _DownloadButton extends StatelessWidget {
+class _FlightTabs extends StatelessWidget {
   final FlightController ctrl;
-  final bool disabled;
-  const _DownloadButton({required this.ctrl, required this.disabled});
+  const _FlightTabs({required this.ctrl});
 
   @override
   Widget build(BuildContext context) {
-    final flights = ctrl.flights;
-    final ready = !disabled && flights.isNotEmpty;
-    final outline = Theme.of(context).colorScheme.outline;
-
-    String dur(Duration d) => d.inMinutes > 0
-        ? '${d.inMinutes} min ${d.inSeconds % 60} s'
-        : '${d.inSeconds} s';
-
-    return PopupMenuButton<int>(
-      enabled: ready,
-      tooltip: 'Select flight to download',
-      onSelected: (i) => ctrl.downloadFlight(flights[i]),
-      itemBuilder: (context) => [
-        for (var i = 0; i < flights.length; i++)
-          PopupMenuItem(
-            value: i,
-            child: Text('Flight ${flights[i].number}  '
-                '(${dur(flights[i].duration)}, ${flights[i].totalCount} samples)'),
-          ),
-      ],
-      child: IgnorePointer(
-        child: OutlinedButton.icon(
-          icon: const Icon(Icons.download, size: 16),
-          label: const Text('Download Data'),
-          onPressed: () {},
-          style: ready ? null : OutlinedButton.styleFrom(foregroundColor: outline.withOpacity(0.38)),
-        ),
+    final list = ctrl.downloaded;
+    if (list.length < 2) return const SizedBox.shrink();
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Row(
+        children: [
+          for (var i = 0; i < list.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ChoiceChip(
+                label: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('Flight ${list[i].metadata.flightNumber ?? i + 1}'),
+                    if (ctrl.isDataSaved(list[i])) ...[
+                      const SizedBox(width: 4),
+                      Icon(Icons.check, size: 14, color: Colors.green[400]),
+                    ],
+                  ],
+                ),
+                tooltip: ctrl.isDataSaved(list[i]) ? 'Saved on this computer' : 'Not saved yet',
+                selected: i == ctrl.viewIndex,
+                showCheckmark: false,
+                onSelected: (_) => ctrl.viewFlight(i),
+              ),
+            ),
+        ],
       ),
+    );
+  }
+}
+
+class _SaveFlightsButton extends StatelessWidget {
+  final FlightController ctrl;
+  const _SaveFlightsButton({required this.ctrl});
+
+  @override
+  Widget build(BuildContext context) {
+    if (ctrl.downloaded.length < 2) return const SizedBox.shrink();
+    return OutlinedButton.icon(
+      icon: const Icon(Icons.library_add_check_outlined, size: 16),
+      label: const Text('Save Flights…'),
+      onPressed: () => showSaveFlights(context, ctrl),
     );
   }
 }
@@ -710,7 +750,7 @@ class _ActionButton extends StatelessWidget {
 
 class _AndroidSaveRow extends StatefulWidget {
   final FlightController ctrl;
-  const _AndroidSaveRow({required this.ctrl});
+  const _AndroidSaveRow({super.key, required this.ctrl});
 
   @override
   State<_AndroidSaveRow> createState() => _AndroidSaveRowState();

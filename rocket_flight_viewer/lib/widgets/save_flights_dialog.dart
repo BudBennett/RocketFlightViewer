@@ -1,16 +1,15 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import '../controllers/flight_controller.dart';
-import '../models/payload_storage.dart';
+import '../models/flight_data.dart';
 import '../utils/theme_utils.dart';
 
-/// Download All: checklist of the flights in payload memory (ticked unless
-/// already saved on this computer), an editable file name per ticked flight,
-/// a folder (desktop), then download + save, then an optional erase prompt.
-/// Viewing or downloading never changes payload memory — erase is always
-/// the user's choice.
-Future<void> showDownloadAll(BuildContext context, FlightController ctrl) async {
-  final items = await showDialog<List<(StoredFlight, String)>>(
+/// Save Flights…: checklist of the downloaded flights (ticked unless already
+/// saved on this computer), an editable file name per ticked flight, a
+/// folder (desktop), then save. Works from memory — nothing is re-read from
+/// the payload, and payload memory is never changed here.
+Future<void> showSaveFlights(BuildContext context, FlightController ctrl) async {
+  final items = await showDialog<List<(FlightData, String)>>(
     context: context,
     builder: (_) => _ChecklistDialog(ctrl: ctrl),
   );
@@ -21,13 +20,15 @@ Future<void> showDownloadAll(BuildContext context, FlightController ctrl) async 
     folder = await ctrl.pickSaveFolder();
     if (folder == null) return;
   }
-  await ctrl.downloadAndSaveFlights(items, folder);
-  if (!context.mounted || !ctrl.isConnected || ctrl.flights.isEmpty) return;
-  await _offerErase(context, ctrl);
+  await ctrl.saveFlights(items, folder);
 }
 
-String _dur(Duration d) =>
-    d.inMinutes > 0 ? '${d.inMinutes} min ${d.inSeconds % 60} s' : '${d.inSeconds} s';
+String _dur(FlightData d) {
+  final s = d.samples;
+  if (s.isEmpty) return '0 s';
+  final secs = (s.last.timeMs / 1000).round();
+  return secs >= 60 ? '${secs ~/ 60} min ${secs % 60} s' : '$secs s';
+}
 
 /// Keeps names usable as file names on every platform, and ending in .csv.
 String _cleanName(String s) {
@@ -46,12 +47,13 @@ class _ChecklistDialog extends StatefulWidget {
 }
 
 class _ChecklistDialogState extends State<_ChecklistDialog> {
-  late final List<StoredFlight> _flights = widget.ctrl.flights;
+  late final List<FlightData> _flights = widget.ctrl.downloaded;
   late final List<bool> _ticked =
-      [for (final f in _flights) !widget.ctrl.isFlightSaved(f)];
+      [for (final d in _flights) !widget.ctrl.isDataSaved(d)];
   late final List<TextEditingController> _names = [
-    for (final f in _flights)
-      TextEditingController(text: widget.ctrl.defaultFileNameFor(f.number)),
+    for (final d in _flights)
+      TextEditingController(
+          text: widget.ctrl.defaultFileNameFor(d.metadata.flightNumber ?? 0)),
   ];
 
   @override
@@ -75,30 +77,25 @@ class _ChecklistDialogState extends State<_ChecklistDialog> {
         ?.copyWith(color: secondaryTextColor(context));
 
     return AlertDialog(
-      title: const Text('Download flights'),
+      title: const Text('Save flights'),
       content: SizedBox(
         width: 520,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              'Flights already saved on this computer are unticked. '
-              'Nothing on the payload is changed.',
-              style: small,
-            ),
+            Text('Flights already saved on this computer are unticked.', style: small),
             const SizedBox(height: 8),
             Flexible(
               child: ListView.builder(
                 shrinkWrap: true,
                 itemCount: _flights.length,
                 itemBuilder: (context, i) {
-                  final f = _flights[i];
-                  final saved = widget.ctrl.isFlightSaved(f);
+                  final d = _flights[i];
+                  final saved = widget.ctrl.isDataSaved(d);
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 6),
                     child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Checkbox(
                           value: _ticked[i],
@@ -109,11 +106,8 @@ class _ChecklistDialogState extends State<_ChecklistDialog> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('Flight ${f.number}'),
-                              Text(
-                                '${_dur(f.duration)}${saved ? ' · saved' : ''}',
-                                style: small,
-                              ),
+                              Text('Flight ${d.metadata.flightNumber ?? i + 1}'),
+                              Text('${_dur(d)}${saved ? ' · saved' : ''}', style: small),
                             ],
                           ),
                         ),
@@ -150,39 +144,9 @@ class _ChecklistDialogState extends State<_ChecklistDialog> {
                     for (var i = 0; i < _flights.length; i++)
                       if (_ticked[i]) (_flights[i], _cleanName(_names[i].text)),
                   ]),
-          child: Text('Download $n'),
+          child: Text('Save $n'),
         ),
       ],
     );
   }
-}
-
-/// Optional, never automatic. The only "will be lost" warning in the flow:
-/// it names the flights not saved on this computer.
-Future<void> _offerErase(BuildContext context, FlightController ctrl) async {
-  final unsaved = [for (final f in ctrl.flights) if (!ctrl.isFlightSaved(f)) f.number];
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (c) => AlertDialog(
-      title: const Text('Erase payload memory?'),
-      content: Text(unsaved.isEmpty
-          ? 'All ${ctrl.flights.length} flights on the payload are saved on this '
-              'computer. Erasing frees the memory and restarts flight numbering at 1.'
-          : 'Not saved on this computer — these will be lost: '
-              '${unsaved.map((n) => 'Flight $n').join(', ')}.\n\n'
-              'Erasing frees the memory and restarts flight numbering at 1.'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(c, false),
-          child: const Text('Keep flights'),
-        ),
-        TextButton(
-          onPressed: () => Navigator.pop(c, true),
-          style: TextButton.styleFrom(foregroundColor: Colors.red),
-          child: const Text('Erase'),
-        ),
-      ],
-    ),
-  );
-  if (ok == true) await ctrl.eraseStorage();
 }

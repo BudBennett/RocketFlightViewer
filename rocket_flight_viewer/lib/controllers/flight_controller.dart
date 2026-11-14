@@ -55,6 +55,8 @@ class FlightController extends ChangeNotifier {
   Set<String> _savedFlights = {};
 
   bool isFlightSaved(StoredFlight f) => _savedFlights.contains(f.fingerprint);
+  bool isDataSaved(FlightData d) =>
+      d.metadata.fingerprint != null && _savedFlights.contains(d.metadata.fingerprint);
 
   Future<void> _markSaved(String? fingerprint) async {
     if (fingerprint == null || !_savedFlights.add(fingerprint)) return;
@@ -119,6 +121,18 @@ class FlightController extends ChangeNotifier {
   // refreshed on connect, after erase and after a firmware update.
   StorageStatus? storage;
   List<StoredFlight> flights = [];
+
+  // "Download Flights" reads every flight into memory; the tabs above the
+  // chart switch between them (flightData/flightStats = the one on view).
+  List<FlightData> downloaded = [];
+  List<FlightStats> _downloadedStats = [];
+  int viewIndex = 0;
+
+  void _clearDownloaded() {
+    downloaded = [];
+    _downloadedStats = [];
+    viewIndex = 0;
+  }
 
   // ---- Field firmware update (UART bootloader, payload fw 2.1.0+) ----
   PayloadFirmwareInfo? payloadFw; // null = not asked yet, or pre-2.1.0 (no 'V' reply)
@@ -215,6 +229,7 @@ class FlightController extends ChangeNotifier {
     configReserveMin = null;
     storage = null;
     flights = [];
+    _clearDownloaded();
     flightData = null;
     flightStats = null;
     downloadProgress = 0.0;
@@ -240,6 +255,7 @@ class FlightController extends ChangeNotifier {
       flightStats = null;
       storage = null;
       flights = [];
+      _clearDownloaded();
       payloadSleeping = false;
       _resetFirmwareState();
       status = AppStatus.connected;
@@ -564,6 +580,7 @@ class FlightController extends ChangeNotifier {
     configReserveMin = null;
     storage = null;
     flights = [];
+    _clearDownloaded();
     flightData = null;
     flightStats = null;
     downloadProgress = 0.0;
@@ -604,24 +621,45 @@ class FlightController extends ChangeNotifier {
     }
   }
 
-  Future<void> downloadFlight(StoredFlight f) async {
-    _busy('Downloading flight ${f.number}…');
+  /// Reads every flight in payload memory (one progress bar) and shows the
+  /// newest. Payload memory is not changed.
+  Future<void> downloadAllFlights() async {
+    if (liveActive) stopLive();
+    final list = flights;
+    if (list.isEmpty) return;
+    final totalBytes = list.fold<int>(0, (a, f) => a + f.totalCount * sampleBytes);
+    var doneBytes = 0;
+    final got = <FlightData>[];
     downloadProgress = 0.0;
-    final data = await _payload.downloadFlight(
-      f,
-      baroType: baroType,
-      onProgress: (p) {
-        downloadProgress = p;
+    for (final f in list) {
+      _busy('Downloading flight ${f.number} of ${list.length}…');
+      final bytes = f.totalCount * sampleBytes;
+      final data = await _payload.downloadFlight(f, baroType: baroType,
+          onProgress: (p) {
+        downloadProgress = totalBytes == 0 ? 1 : (doneBytes + p * bytes) / totalBytes;
         notifyListeners();
-      },
-    );
-    if (data != null) {
-      flightData = data;
-      flightStats = FlightStats.fromData(data);
-      _done('Downloaded ${data.metadata.totalCount} samples');
-    } else {
-      _error('Download failed — check connection or no data recorded');
+      });
+      if (data == null) {
+        downloadProgress = 0.0;
+        _error('Download of flight ${f.number} failed — check the connection');
+        return;
+      }
+      got.add(data);
+      doneBytes += bytes;
     }
+    downloaded = got;
+    _downloadedStats = [for (final d in got) FlightStats.fromData(d)];
+    downloadProgress = 0.0;
+    viewFlight(got.length - 1);
+    _done('Downloaded ${got.length} flight${got.length == 1 ? '' : 's'}');
+  }
+
+  void viewFlight(int i) {
+    if (i < 0 || i >= downloaded.length) return;
+    viewIndex = i;
+    flightData = downloaded[i];
+    flightStats = _downloadedStats[i];
+    notifyListeners();
   }
 
   Future<void> fetchConfig() async {
@@ -715,30 +753,14 @@ class FlightController extends ChangeNotifier {
   Future<String?> pickSaveFolder() =>
       FilePicker.getDirectoryPath(dialogTitle: 'Choose a folder for the flight files');
 
-  /// Download All: downloads each (flight, file name) and saves it as CSV —
+  /// Save Flights…: writes each downloaded (flight, file name) as CSV —
   /// into [folder] on desktop (an existing file is never overwritten: a
   /// " (2)" etc. suffix is added), or via the system save dialog on Android.
   /// Returns the number of flights saved.
-  Future<int> downloadAndSaveFlights(
-      List<(StoredFlight, String)> items, String? folder) async {
-    if (liveActive) stopLive();
-    final totalBytes = items.fold<int>(0, (a, e) => a + e.$1.totalCount * sampleBytes);
-    var doneBytes = 0;
+  Future<int> saveFlights(List<(FlightData, String)> items, String? folder) async {
     var saved = 0;
-    downloadProgress = 0.0;
-    for (final (f, name) in items) {
-      _busy('Downloading flight ${f.number} (${saved + 1} of ${items.length})…');
-      final bytes = f.totalCount * sampleBytes;
-      final data = await _payload.downloadFlight(f, baroType: baroType,
-          onProgress: (p) {
-        downloadProgress = totalBytes == 0 ? 1 : (doneBytes + p * bytes) / totalBytes;
-        notifyListeners();
-      });
-      doneBytes += bytes;
-      if (data == null) {
-        _error('Download of flight ${f.number} failed — $saved of ${items.length} saved');
-        return saved;
-      }
+    for (final (data, name) in items) {
+      if (!Platform.isAndroid) _busy('Saving ${saved + 1} of ${items.length}…');
       final csv = csvText(data);
       try {
         if (Platform.isAndroid) {
@@ -747,13 +769,13 @@ class FlightController extends ChangeNotifier {
           await File(_uniquePath(folder!, name)).writeAsString(csv);
         }
       } catch (e) {
-        _error('Saving flight ${f.number} failed: $e — $saved of ${items.length} saved');
+        _error('Saving flight ${data.metadata.flightNumber} failed: $e — '
+            '$saved of ${items.length} saved');
         return saved;
       }
-      await _markSaved(f.fingerprint);
+      await _markSaved(data.metadata.fingerprint);
       saved++;
     }
-    downloadProgress = 0.0;
     _done('Saved $saved flight${saved == 1 ? '' : 's'}'
         '${folder != null ? ' to $folder' : ''}');
     return saved;
@@ -1001,6 +1023,7 @@ class FlightController extends ChangeNotifier {
     }
     flightData = null;
     flightStats = null;
+    _clearDownloaded();
     await refreshStorage();
     if (status == AppStatus.error) return;
     if (ok) {
