@@ -62,6 +62,8 @@ class StoredFlight {
   int get calibDrdyCount => _u16(15);
   int get calibElapsedTicks => _u16(17) | (_u16(19) << 16);
   int get preLaunchCount => _u16(21);
+  /// Header byte 23 bit0 (fw 2.2.0+): pre-launch records carry real gyro.
+  bool get preLaunchGyro => (header[23] & 0x01) != 0;
 
   int get sampleAddr => headerAddr + flightHeaderBytes;
   int get nextHeaderAddr => sampleAddr + totalCount * sampleBytes;

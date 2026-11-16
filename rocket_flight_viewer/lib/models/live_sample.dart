@@ -1,11 +1,14 @@
+import 'imu_cal.dart';
+
 class LiveSample {
   final int rawPress;
-  final int accelX; // mg (LSM6DSO32 ±32g, raw ≈ mg 1:1)
+  final int accelX; // raw counts (±32 g, ~1025 per g — see imu_cal.dart)
   final int accelY;
   final int accelZ;
-  final int gyroX; // raw int16, ±500 dps FS
+  final int gyroX; // raw counts (±500 dps, 17.5 mdps/LSB)
   final int gyroY;
   final int gyroZ;
+  final AccelCal cal; // the connected payload's calibration (or nominal)
 
   const LiveSample({
     required this.rawPress,
@@ -15,16 +18,17 @@ class LiveSample {
     required this.gyroX,
     required this.gyroY,
     required this.gyroZ,
+    this.cal = AccelCal.nominal,
   });
 
-  double get accelXg => accelX / 1000.0;
-  double get accelYg => accelY / 1000.0;
-  double get accelZg => accelZ / 1000.0;
+  double get accelXg => cal.xG(accelX);
+  double get accelYg => cal.yG(accelY);
+  double get accelZg => cal.zG(accelZ);
 
-  static const double _gyroScale = 500.0 / 32768.0;
-  double get gyroXdps => gyroX * _gyroScale;
-  double get gyroYdps => gyroY * _gyroScale;
-  double get gyroZdps => gyroZ * _gyroScale;
+  // No gyro bias in live view — it's measured per flight, on the pad.
+  double get gyroXdps => gyroX * gyroDpsPerLsb;
+  double get gyroYdps => gyroY * gyroDpsPerLsb;
+  double get gyroZdps => gyroZ * gyroDpsPerLsb;
 }
 
 class LivePoint {

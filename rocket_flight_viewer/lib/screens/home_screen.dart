@@ -10,6 +10,7 @@ import '../widgets/firmware_widgets.dart';
 import '../widgets/save_flights_dialog.dart';
 import 'settings_screen.dart';
 import 'history_screen.dart';
+import 'imu_cal_screen.dart';
 
 Future<void> _saveFlightData(BuildContext context, FlightController ctrl) async {
   final fileName = ctrl.defaultExportFileName;
@@ -138,6 +139,13 @@ class _FlightDataTabState extends State<_FlightDataTab> {
         history: ctrl.liveHistory,
         useImperial: ctrl.useImperial,
         baroType: ctrl.baroType,
+        onCalibrate: ctrl.calSupported && !Platform.isAndroid
+            ? () {
+                ctrl.stopLive();
+                Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const ImuCalScreen()));
+              }
+            : null,
       );
     }
 

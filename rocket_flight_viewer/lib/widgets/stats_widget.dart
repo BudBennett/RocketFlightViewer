@@ -81,7 +81,15 @@ class StatsWidget extends StatelessWidget {
                           ? '${(stats.maxAccelMg / 1000.0).toStringAsFixed(2)} g'
                           : '—'),
                   dataRow('Max altitude', maxAltStr),
+                  dataRow('Max velocity', _speed(stats.maxVelocityMps)),
+                  dataRow('Descent rate', _speed(stats.descentRateMps)),
                   dataRow('Arm altitude', armAlt),
+                  if (stats.hasFlightPath) ...[
+                    dataRow('Launch lean', _deg(stats.launchLeanDeg)),
+                    dataRow('Max roll rate', _rate(stats.maxRollRateDps)),
+                    if (stats.flightPathNote != null)
+                      dataRow('⚠ Lean / roll', stats.flightPathNote!),
+                  ],
                 ],
               ),
             ],
@@ -217,6 +225,24 @@ class StatsWidget extends StatelessWidget {
                       deltaAccelStr()),
                   dataRow('Max altitude', altStr(stats), altStr(s2),
                       deltaAltStr()),
+                  dataRow('Max velocity',
+                      _speed(stats.maxVelocityMps, sep: ' / '),
+                      _speed(s2.maxVelocityMps, sep: ' / '),
+                      _deltaSpeed(stats.maxVelocityMps, s2.maxVelocityMps)),
+                  dataRow('Descent rate',
+                      _speed(stats.descentRateMps, sep: ' / '),
+                      _speed(s2.descentRateMps, sep: ' / '),
+                      _deltaSpeed(stats.descentRateMps, s2.descentRateMps)),
+                  if (stats.hasFlightPath || s2.hasFlightPath) ...[
+                    dataRow('Launch lean',
+                        _deg(stats.launchLeanDeg),
+                        _deg(s2.launchLeanDeg),
+                        _delta(stats.launchLeanDeg, s2.launchLeanDeg, '°')),
+                    dataRow('Max roll rate',
+                        _rate(stats.maxRollRateDps),
+                        _rate(s2.maxRollRateDps),
+                        _delta(stats.maxRollRateDps, s2.maxRollRateDps, ' °/s')),
+                  ],
                 ],
               ),
             ],
@@ -224,6 +250,28 @@ class StatsWidget extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  static const double _ftPerM = 3.28084;
+
+  String _speed(double? mps, {String sep = '  /  '}) {
+    if (mps == null) return '—';
+    return '${mps.toStringAsFixed(1)} m/s$sep${(mps * _ftPerM).toStringAsFixed(1)} ft/s';
+  }
+
+  String _deltaSpeed(double? a, double? b) {
+    if (a == null || b == null) return '—';
+    final d = a - b;
+    final sign = d >= 0 ? '+' : '';
+    return '$sign${d.toStringAsFixed(1)} m/s / $sign${(d * _ftPerM).toStringAsFixed(1)} ft/s';
+  }
+
+  String _deg(double? d) => d == null ? '—' : '${d.toStringAsFixed(1)}°';
+  String _rate(double? r) => r == null ? '—' : '${r.toStringAsFixed(0)} °/s';
+  String _delta(double? a, double? b, String unit) {
+    if (a == null || b == null) return '—';
+    final d = a - b;
+    return '${d >= 0 ? '+' : ''}${d.toStringAsFixed(1)}$unit';
   }
 
   String _ms(int ms, {String orElse = '— (not detected)'}) {

@@ -2,6 +2,7 @@ import 'dart:typed_data';
 import '../models/flight_data.dart';
 import '../models/firmware_package.dart';
 import '../models/flight_sample.dart';
+import '../models/imu_cal.dart';
 import '../models/live_sample.dart';
 import '../models/payload_storage.dart';
 import 'base_serial_service.dart';
@@ -122,7 +123,9 @@ class PayloadService {
   // device, fetched via getProductInfo() — stamped onto the returned metadata
   // so altitude scaling stays correct after download.
   Future<FlightData?> downloadFlight(StoredFlight f,
-      {int baroType = 1, void Function(double progress)? onProgress}) async {
+      {int baroType = 1,
+      AccelCal accelCal = AccelCal.nominal,
+      void Function(double progress)? onProgress}) async {
     final fastPeriodMs = f.fastPeriodMs;
     final slowPeriodMs = f.slowPeriodMs;
     final fastCount = f.fastCount;
@@ -151,6 +154,7 @@ class PayloadService {
       flightNumber: f.number,
       fingerprint: f.fingerprint,
       baroType: baroType,
+      preLaunchGyro: f.preLaunchGyro,
     );
 
     if (totalCount == 0) {
@@ -195,7 +199,32 @@ class PayloadService {
       ));
     }
 
-    return FlightData(metadata: metadata, samples: samples);
+    return FlightData.calibrated(
+        metadata: metadata, samples: samples, accel: accelCal);
+  }
+
+  /// 'K' (fw 2.2.0+): the payload's 16-byte IMU calibration block. Returns
+  /// null if the payload doesn't answer (older firmware ignores 'K'), the
+  /// raw block otherwise — decode with AccelCal.fromBlob.
+  Future<List<int>?> readCalBlock() async {
+    _serial.flushRx();
+    if (!_serial.sendBytes([0x4B])) return null; // 'K'
+    return _serial.readBytes(AccelCal.blobSize, timeoutMs: 700);
+  }
+
+  /// 'W' + 16 bytes: store the calibration block, then read it back.
+  Future<bool> writeCalBlock(List<int> block) async {
+    _serial.flushRx();
+    if (!_serial.sendBytes([0x57, ...block])) return false; // 'W'
+    // 16 data-EEPROM byte writes at ~4 ms each.
+    final ack = await _serial.readBytes(1, timeoutMs: 1500);
+    if (ack == null || ack[0] != 0x41) return false;
+    final back = await readCalBlock();
+    if (back == null) return false;
+    for (var i = 0; i < block.length; i++) {
+      if (back[i] != block[i]) return false;
+    }
+    return true;
   }
 
   // Lower nibble: productType (2=STANDARD, 3=PRO up to fw 2.1.x; 4 = unified
@@ -203,10 +232,10 @@ class PayloadService {
   // Upper nibble: baroType
   // (1=LPS22HB, 2=BMP581) — 0 on firmware predating BMP581 support, which
   // only ever shipped with LPS22HB, so the caller should treat 0 as LPS22HB.
-  Future<(int, int)?> getProductInfo() async {
+  Future<(int, int)?> getProductInfo({int timeoutMs = 2000}) async {
     _serial.flushRx();
     if (!_serial.sendBytes([0x49])) return null; // 'I'
-    final data = await _serial.readBytes(1, timeoutMs: 2000);
+    final data = await _serial.readBytes(1, timeoutMs: timeoutMs);
     if (data == null) return null;
     final productType = data[0] & 0x0F;
     final baroType = (data[0] >> 4) == 0 ? 1 : (data[0] >> 4);
@@ -254,7 +283,7 @@ class PayloadService {
     return data != null && data[0] == 0x41; // 'A'
   }
 
-  Future<LiveSample?> getLiveSample() async {
+  Future<LiveSample?> getLiveSample({AccelCal accelCal = AccelCal.nominal}) async {
     _serial.flushRx();
     if (!_serial.sendBytes([0x4C])) return null; // 'L'
     // Firmware sends 15 bytes: pressure(3) + accel(6) + gyro(6), all LE.
@@ -268,6 +297,7 @@ class PayloadService {
       gyroX:   _s16(data[9]  | (data[10] << 8)),
       gyroY:   _s16(data[11] | (data[12] << 8)),
       gyroZ:   _s16(data[13] | (data[14] << 8)),
+      cal: accelCal,
     );
   }
 

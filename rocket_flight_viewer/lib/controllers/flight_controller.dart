@@ -13,6 +13,7 @@ import '../models/flight_sample.dart';
 import '../models/comm_entry.dart';
 import '../models/flight_data.dart';
 import '../models/flight_stats.dart';
+import '../models/imu_cal.dart';
 import '../models/live_sample.dart';
 import '../models/payload_storage.dart';
 import '../services/base_serial_service.dart';
@@ -107,6 +108,14 @@ class FlightController extends ChangeNotifier {
   // read their flights or settings. null = unknown.
   int? productType;
   int baroType = 1;         // 1=LPS22HB, 2=BMP581; defaults to LPS22HB until connected
+
+  // The connected payload's accelerometer calibration ('K', fw 2.2.0+);
+  // nominal = none stored. Applied to live view and to downloaded flights.
+  AccelCal accelCal = AccelCal.nominal;
+  bool calSupported = false; // payload answered 'K'
+  // Calibration screen open: it polls 'L' itself; the battery poll stays off
+  // the line meanwhile so replies can't interleave.
+  bool calibrating = false;
 
   // True after a successful sleepForCharging() 'Z' command: the PIC is asleep
   // (~22µA) with USB still connected for charging. It only wakes on a real
@@ -220,6 +229,8 @@ class FlightController extends ChangeNotifier {
     _resetFirmwareState();
     productType = null;
     baroType = 1;
+    accelCal = AccelCal.nominal;
+    calSupported = false;
     batteryAdcCounts = null;
     configThrMg = null;
     configLpfSetting = null;
@@ -250,6 +261,8 @@ class FlightController extends ChangeNotifier {
       configReserveMin = null;
       productType = null;
       baroType = 1;
+      accelCal = AccelCal.nominal;
+      calSupported = false;
       batteryAdcCounts = null;
       flightData = null;
       flightStats = null;
@@ -268,13 +281,34 @@ class FlightController extends ChangeNotifier {
   }
 
   Future<void> _fetchOnConnect() async {
-    await _fetchProductType();
+    // Resend 'I' every 300 ms for ~1.5 s. If still silent, close and reopen
+    // the port (up to 3 times) and try again: after a USB replug the
+    // MCP2221A sometimes runs at the wrong baud, so the payload receives
+    // garbage and stays silent — a fresh open re-sends the serial settings
+    // (CLAUDE.md v2.2.0 item 2, 2026-11-16).
+    for (var open = 0; open < 4 && productType == null; open++) {
+      if (open > 0 && !await _reopenPort(open)) return;
+      for (var i = 0; i < 5 && productType == null; i++) {
+        if (status != AppStatus.connected) return;
+        await _fetchProductType(timeoutMs: 300);
+      }
+    }
     // No answer to 'I': the payload may be sitting in the bootloader (an
     // interrupted update, or a stray 'U'). Check before reporting an error.
     if (productType == null && await _probeBootloader()) return;
+    // Still nothing: the payload is silent. Don't carry on as if connected
+    // (that used to end in "arming re-enabled" with no payload identified).
+    if (productType == null) {
+      if (status == AppStatus.connected) {
+        _error('Payload on $selectedPort is not responding — unplug and '
+            'replug the USB cable, then Connect');
+      }
+      return;
+    }
     await _fetchFirmwareInfo();
     if (hasStorage) {
       await _fetchConfigOnConnect();
+      await _fetchAccelCal();
       await refreshStorage();
     }
     await _fetchBatteryVoltage();
@@ -287,13 +321,33 @@ class FlightController extends ChangeNotifier {
     _scheduleBatteryPoll();
   }
 
+  /// Closes and reopens the serial port during connect (payload silent).
+  /// False if the port could not be reopened (status → error).
+  Future<bool> _reopenPort(int attempt) async {
+    final port = selectedPort;
+    if (port == null) return false;
+    statusMessage = 'Connected to $port — payload not answering, '
+        'reopening port ($attempt/3)…';
+    notifyListeners();
+    _serial.onDisconnect = null;
+    _serial.disconnect();
+    await Future.delayed(const Duration(milliseconds: 500));
+    if (status != AppStatus.connected) return false;  // user hit Disconnect
+    if (!await _serial.connectAsync(port)) {
+      _error('Failed to reopen $port — unplug and replug the USB cable, then Connect');
+      return false;
+    }
+    _serial.onDisconnect = _onPortUnplugged;
+    return true;
+  }
+
   void _scheduleBatteryPoll() {
     _batteryTimer?.cancel();
     _batteryTimer = Timer(const Duration(seconds: 30), () => _pollBattery());
   }
 
-  Future<void> _fetchProductType() async {
-    final info = await _payload.getProductInfo();
+  Future<void> _fetchProductType({int timeoutMs = 2000}) async {
+    final info = await _payload.getProductInfo(timeoutMs: timeoutMs);
     if (info != null && (info.$1 >= 2 && info.$1 <= productUnified)) {
       productType = info.$1;
       baroType = info.$2;
@@ -432,6 +486,7 @@ class FlightController extends ChangeNotifier {
     await _fetchFirmwareInfo();
     if (hasStorage) {
       await _fetchConfigOnConnect();
+      await _fetchAccelCal();
       await refreshStorage();
     }
     await _fetchBatteryVoltage();
@@ -540,6 +595,35 @@ class FlightController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _fetchAccelCal() async {
+    final block = await _payload.readCalBlock();
+    calSupported = block != null;
+    accelCal = block == null ? AccelCal.nominal : (AccelCal.fromBlob(block) ?? AccelCal.nominal);
+    notifyListeners();
+  }
+
+  /// One live sample for the calibration screen (raw counts; no live-view
+  /// history). Null if the payload doesn't answer.
+  Future<LiveSample?> calibrationSample() async {
+    if (!isConnected || isBusy) return null;
+    return _payload.getLiveSample(accelCal: accelCal);
+  }
+
+  /// Stores [cal] on the payload (or clears it when null), verified by
+  /// read-back. Flights downloaded afterwards use it.
+  Future<bool> saveAccelCal(AccelCal? cal) async {
+    if (liveActive) stopLive();
+    _busy(cal == null ? 'Clearing calibration…' : 'Saving calibration…');
+    final ok = await _payload.writeCalBlock(cal?.toBlob() ?? AccelCal.clearedBlob);
+    if (ok) {
+      accelCal = cal ?? AccelCal.nominal;
+      _done(cal == null ? 'Calibration cleared' : 'Calibration saved to payload');
+    } else {
+      _error('Calibration save failed — check the connection');
+    }
+    return ok;
+  }
+
   Future<void> _fetchBatteryVoltage() async {
     final counts = await _payload.getBatteryVoltage();
     if (counts != null) {
@@ -552,6 +636,10 @@ class FlightController extends ChangeNotifier {
     // Never talk to the bootloader with app commands: any byte restarts its
     // idle timeout (and it can't answer 'B' anyway).
     if (!isConnected || isBusy || updating || bootloaderResident != null) return;
+    if (calibrating) {
+      _scheduleBatteryPoll();
+      return;
+    }
     final counts = await _payload.getBatteryVoltage();
     if (counts != null) {
       batteryAdcCounts = counts;
@@ -571,6 +659,8 @@ class FlightController extends ChangeNotifier {
     _resetFirmwareState();
     productType = null;
     baroType = 1;
+    accelCal = AccelCal.nominal;
+    calSupported = false;
     batteryAdcCounts = null;
     configThrMg = null;
     configLpfSetting = null;
@@ -610,7 +700,7 @@ class FlightController extends ChangeNotifier {
   Future<void> _pollLive() async {
     if (!isConnected || isBusy || _livePolling) return;
     _livePolling = true;
-    final sample = await _payload.getLiveSample();
+    final sample = await _payload.getLiveSample(accelCal: accelCal);
     _livePolling = false;
     if (sample != null && liveActive) {
       liveSample = sample;
@@ -635,7 +725,7 @@ class FlightController extends ChangeNotifier {
       _busy('Downloading flight ${f.number} of ${list.length}…');
       final bytes = f.totalCount * sampleBytes;
       final data = await _payload.downloadFlight(f, baroType: baroType,
-          onProgress: (p) {
+          accelCal: accelCal, onProgress: (p) {
         downloadProgress = totalBytes == 0 ? 1 : (doneBytes + p * bytes) / totalBytes;
         notifyListeners();
       });
@@ -797,7 +887,7 @@ class FlightController extends ChangeNotifier {
     final groundRawPress = data.groundRawPress;
 
     final sb = StringBuffer();
-    sb.writeln('# format_version=1');
+    sb.writeln('# format_version=2');
     if (data.metadata.flightNumber != null) {
       sb.writeln('# flight_number=${data.metadata.flightNumber}');
     }
@@ -819,27 +909,53 @@ class FlightController extends ChangeNotifier {
     // than trusting a stored one. Stats/chart displays subtract this from
     // time_s to align on true ignition.
     sb.writeln('# ignition_offset_ms=${data.ignitionOffsetMs}');
-    sb.writeln('time_s,raw_press,altitude_m,accel_x_mg,accel_y_mg,accel_z_mg,accel_mag_g,gyro_x_dps,gyro_y_dps,gyro_z_dps');
+    // Accel/gyro columns are raw sensor counts (format 2+). To convert:
+    final imu = data.imu;
+    sb.writeln('# accel_g = (accel_raw - offset) / counts_per_g ; '
+        'gyro_dps = (gyro_raw - gyro_bias) * $gyroDpsPerLsb');
+    sb.writeln('# accel_cal=${imu.accel.toCsv()}  (offset_x,y,z,counts_per_g_x,y,z'
+        '${imu.accel.calibrated ? '' : ' — datasheet nominal, payload not calibrated'})');
+    sb.writeln('# pre_launch_gyro=${data.metadata.preLaunchGyro ? 1 : 0}');
+    // Informational, like ignition_offset_ms: the app recomputes it from the
+    // pre-launch rows on import.
+    sb.writeln('# gyro_bias=${imu.gyroBias?.toCsv() ?? '0,0,0  (not measured)'}');
+    sb.writeln('time_s,raw_press,altitude_m,accel_x_raw,accel_y_raw,accel_z_raw,accel_mag_g,gyro_x_raw,gyro_y_raw,gyro_z_raw');
 
     for (final s in data.samples) {
       final altM = lps22hb.altitudeM(s.rawPress, groundRawPress).toStringAsFixed(2);
-      final gx = (s.gyroX * FlightSample.gyroScaleDps).toStringAsFixed(2);
-      final gy = (s.gyroY * FlightSample.gyroScaleDps).toStringAsFixed(2);
-      final gz = (s.gyroZ * FlightSample.gyroScaleDps).toStringAsFixed(2);
-      sb.writeln('${s.timeSec.toStringAsFixed(3)},${s.rawPress},$altM,${s.accelX},${s.accelY},${s.accelZ},${s.accelMagG.toStringAsFixed(4)},$gx,$gy,$gz');
+      sb.writeln('${s.timeSec.toStringAsFixed(3)},${s.rawPress},$altM,'
+          '${s.accelX},${s.accelY},${s.accelZ},${s.accelMagG.toStringAsFixed(4)},'
+          '${s.gyroX},${s.gyroY},${s.gyroZ}');
     }
     return sb.toString();
   }
+
+  // Format 1 (app <= 2.1.x) wrote gyro as dps at this (wrong) scale.
+  static const _v1GyroDpsPerLsb = 500.0 / 32768.0;
 
   (FlightData, FlightStats, String, bool) _parseCsvContent(String content, String fileName) {
     final lines = const LineSplitter().convert(content);
     int fastPeriodMs = 20, slowPeriodMs = 1000, preLaunchCount = 0, fastCount = 0, totalCount = 0;
     int groundRawPress = 0, groundRawTemp = 0, baroType = 1;
     bool hasVersion = false;
+    int formatVersion = 1;
+    bool preLaunchGyro = false;
+    AccelCal accelCal = AccelCal.nominal;
 
     for (final line in lines) {
       if (!line.startsWith('#')) break;
-      if (line.contains('format_version=')) hasVersion = true;
+      final fv = RegExp(r'format_version=(\d+)').firstMatch(line);
+      if (fv != null) {
+        hasVersion = true;
+        formatVersion = int.parse(fv.group(1)!);
+      }
+      final ac = RegExp(r'accel_cal=([-\d.,]+)').firstMatch(line);
+      if (ac != null) {
+        accelCal = AccelCal.parseCsv(ac.group(1)!,
+                calibrated: !line.contains('not calibrated')) ??
+            AccelCal.nominal;
+      }
+      if (line.contains('pre_launch_gyro=1')) preLaunchGyro = true;
       final m1 = RegExp(r'fast_period_ms=(\d+)').firstMatch(line);
       final m2 = RegExp(r'slow_period_ms=(\d+)').firstMatch(line);
       final m3 = RegExp(r'pre_launch_count=(\d+)').firstMatch(line);
@@ -867,9 +983,13 @@ class FlightController extends ChangeNotifier {
       if (line.isEmpty) continue;
       final p = line.split(',');
       if (p.length < 10) continue;
-      final gyroX = (double.parse(p[7]) / FlightSample.gyroScaleDps).round();
-      final gyroY = (double.parse(p[8]) / FlightSample.gyroScaleDps).round();
-      final gyroZ = (double.parse(p[9]) / FlightSample.gyroScaleDps).round();
+      // Format 1 gyro columns are dps (at the old scale); format 2+ raw counts.
+      int gyro(String v) => formatVersion >= 2
+          ? int.parse(v)
+          : (double.parse(v) / _v1GyroDpsPerLsb).round();
+      final gyroX = gyro(p[7]);
+      final gyroY = gyro(p[8]);
+      final gyroZ = gyro(p[9]);
       samples.add(FlightSample(
         timeMs: (double.parse(p[0]) * 1000).round(),
         rawPress: int.parse(p[1]),
@@ -885,7 +1005,7 @@ class FlightController extends ChangeNotifier {
 
     if (samples.isEmpty) throw 'CSV contains no valid samples';
 
-    final data = FlightData(
+    final data = FlightData.calibrated(
       metadata: FlightMetadata(
         fastPeriodMs: fastPeriodMs,
         slowPeriodMs: slowPeriodMs,
@@ -895,8 +1015,10 @@ class FlightController extends ChangeNotifier {
         groundRawPress: groundRawPress,
         groundRawTemp: groundRawTemp,
         baroType: baroType,
+        preLaunchGyro: preLaunchGyro,
       ),
       samples: samples,
+      accel: accelCal,
     );
     final stats = FlightStats.fromData(data);
     return (data, stats, fileName, !hasVersion);

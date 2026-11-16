@@ -29,14 +29,23 @@ class SerialService extends BaseSerialService {
         return false;
       }
       final config = SerialPortConfig();
-      // Firmware UART runs at 57600 (see uart.c) — kept permanently as of
-      // 2026-06-26, not a temporary bring-up rate.
-      config.baudRate = 57600;
       config.bits = 8;
       config.parity = SerialPortParity.none;
       config.stopBits = 1;
       config.rts = SerialPortRts.off;
       config.dtr = SerialPortDtr.off;
+      // Set 9600 first so the 57600 below is a real change and Windows must
+      // send it to the MCP2221A. Found 2026-11-16 with the DEBUG_TRACE
+      // firmware: after a USB replug the PIC entered USB mode cleanly but
+      // received the app's 'I' as garbage (0xFE / framing errors) — the
+      // MCP2221A was at the wrong baud. Likely Windows skipping a line-coding
+      // request it thought was unchanged; a reopen fixed it.
+      config.baudRate = 9600;
+      _port!.config = config;
+      await Future.delayed(const Duration(milliseconds: 50));
+      // Firmware UART runs at 57600 (see uart.c) — kept permanently as of
+      // 2026-06-26, not a temporary bring-up rate.
+      config.baudRate = 57600;
       _port!.config = config;
 
       _reader = SerialPortReader(_port!);

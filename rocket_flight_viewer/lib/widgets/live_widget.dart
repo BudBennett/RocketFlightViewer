@@ -14,6 +14,7 @@ class LiveWidget extends StatefulWidget {
   final List<LivePoint> history;
   final bool useImperial;
   final int baroType; // 1=LPS22HB, 2=BMP581
+  final VoidCallback? onCalibrate; // null = payload can't store a calibration
 
   const LiveWidget({
     super.key,
@@ -21,6 +22,7 @@ class LiveWidget extends StatefulWidget {
     required this.history,
     this.useImperial = true,
     this.baroType = 1,
+    this.onCalibrate,
   });
 
   @override
@@ -94,6 +96,29 @@ class _LiveWidgetState extends State<LiveWidget> {
               _AxisRow(axis: 'X', value: s.accelXg, unit: 'g'),
               _AxisRow(axis: 'Y', value: s.accelYg, unit: 'g'),
               _AxisRow(axis: 'Z', value: s.accelZg, unit: 'g'),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      // Calibration is a desktop (bench) job, like firmware updates.
+                      Platform.isAndroid
+                          ? (s.cal.calibrated
+                              ? 'Calibrated'
+                              : 'Not calibrated — calibrate with the desktop Viewer')
+                          : widget.onCalibrate == null
+                              ? 'Calibration needs newer payload firmware — reinstall it (Settings → Payload Firmware)'
+                              : s.cal.calibrated ? 'Calibrated' : 'Not calibrated',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                  if (widget.onCalibrate != null)
+                    TextButton.icon(
+                      onPressed: widget.onCalibrate,
+                      icon: const Icon(Icons.tune, size: 18),
+                      label: const Text('Calibrate…'),
+                    ),
+                ],
+              ),
             ],
           ),
           const SizedBox(height: 12),

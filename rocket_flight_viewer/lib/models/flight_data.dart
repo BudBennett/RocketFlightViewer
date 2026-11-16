@@ -1,4 +1,7 @@
+import 'dart:math';
+
 import 'flight_sample.dart';
+import 'imu_cal.dart';
 
 class FlightMetadata {
   final int fastPeriodMs;
@@ -12,6 +15,7 @@ class FlightMetadata {
   final int? flightNumber;         // 1-based position in payload memory at download; null = from CSV
   final String? fingerprint;       // StoredFlight.fingerprint at download — "already saved" tracking
   final int baroType;               // 1=LPS22HB, 2=BMP581; defaults to LPS22HB for files predating this field
+  final bool preLaunchGyro;         // pre-launch records carry real gyro (fw 2.2.0+ header flag)
 
   const FlightMetadata({
     required this.fastPeriodMs,
@@ -25,6 +29,7 @@ class FlightMetadata {
     this.flightNumber,
     this.fingerprint,
     this.baroType = 1,
+    this.preLaunchGyro = false,
   });
 }
 
@@ -34,6 +39,57 @@ class FlightData {
 
   const FlightData({required this.metadata, required this.samples});
 
+  /// Builds a flight from raw samples: applies [accel] (the payload's stored
+  /// calibration, or nominal) and the gyro bias measured on the pad — the
+  /// average of the resting pre-launch samples before ignition. Raw counts
+  /// in the samples are never changed.
+  factory FlightData.calibrated({
+    required FlightMetadata metadata,
+    required List<FlightSample> samples,
+    AccelCal accel = AccelCal.nominal,
+  }) {
+    final withAccel = FlightData(
+        metadata: metadata,
+        samples: [for (final s in samples) s.withImu(ImuCal(accel))]);
+    final bias = withAccel._padGyroBias();
+    if (bias == null) return withAccel;
+    final imu = ImuCal(accel, bias);
+    return FlightData(
+        metadata: metadata, samples: [for (final s in samples) s.withImu(imu)]);
+  }
+
+  static const _minBiasSamples = 5;
+  // The pre-launch average is only a bias if the payload was really still
+  // (on a rail). Hand-held before a toss it swings by tens of dps — then
+  // the "bias" is just hand motion, so report none rather than subtract it.
+  static const _maxBiasStdDps = 2.0;
+
+  GyroBias? _padGyroBias() {
+    if (!metadata.preLaunchGyro) return null;
+    final n = min(metadata.preLaunchCount, samples.length);
+    final ign = ignitionOffsetMs;
+    final used = [
+      for (var i = 0; i < n; i++)
+        if (samples[i].timeMs < ign && samples[i].accelMagG < restingAccelMagGMax)
+          samples[i]
+    ];
+    if (used.length < _minBiasSamples) return null;
+    final maxStd = _maxBiasStdDps / gyroDpsPerLsb;
+    double? meanIfStill(int Function(FlightSample) f) {
+      final m = used.fold<double>(0, (a, s) => a + f(s)) / used.length;
+      final v = used.fold<double>(0, (a, s) => a + (f(s) - m) * (f(s) - m)) / used.length;
+      return sqrt(v) <= maxStd ? m : null;
+    }
+    final x = meanIfStill((s) => s.gyroX);
+    final y = meanIfStill((s) => s.gyroY);
+    final z = meanIfStill((s) => s.gyroZ);
+    if (x == null || y == null || z == null) return null;
+    return GyroBias(x, y, z);
+  }
+
+  /// The calibration applied to this flight's samples.
+  ImuCal get imu => samples.isEmpty ? ImuCal.nominal : samples.first.imu;
+
   bool get isEmpty => samples.isEmpty;
 
   // Below this, the IMU is still reading resting gravity, not ignition
@@ -42,7 +98,7 @@ class FlightData {
   // total), so it never excludes a genuinely-resting sample for any valid
   // device configuration, while still catching real disturbance (ignition
   // vibration measured 1.7-3.3g in the tail of a real pre-launch buffer).
-  static const double _restingAccelMagGMax = 1.3;
+  static const double restingAccelMagGMax = 1.3;
 
   // Ground reference pressure ("launch altitude"): average of the pre-launch
   // ring-buffer samples (~500ms immediately before launch) to average out
@@ -58,7 +114,7 @@ class FlightData {
         ? metadata.preLaunchCount
         : samples.length;
     final resting =
-        samples.take(n).where((s) => s.accelMagG < _restingAccelMagGMax);
+        samples.take(n).where((s) => s.accelMagG < restingAccelMagGMax);
     if (resting.isNotEmpty) {
       final sum = resting.fold<int>(0, (acc, s) => acc + s.rawPress);
       return (sum / resting.length).round();
@@ -72,7 +128,7 @@ class FlightData {
   // been above threshold for launch_confirm_samples consecutive samples,
   // which lags the real onset of motion; real ignition is found by scanning
   // the pre-launch buffer forward with a two-threshold (hysteresis) rule:
-  // a candidate is (re)armed only on crossing _restingAccelMagGMax (clearly
+  // a candidate is (re)armed only on crossing restingAccelMagGMax (clearly
   // above resting noise, so a flat/quiet buffer never picks an arbitrary
   // early point), then reset if it later dips back below 1g/unity (real
   // sustained thrust shouldn't crash back to bare gravity). The last
@@ -88,7 +144,7 @@ class FlightData {
       final g = samples[i].accelMagG;
       if (g < 1.0) {
         candidateMs = null;
-      } else if (candidateMs == null && g >= _restingAccelMagGMax) {
+      } else if (candidateMs == null && g >= restingAccelMagGMax) {
         candidateMs = samples[i].timeMs;
       }
     }

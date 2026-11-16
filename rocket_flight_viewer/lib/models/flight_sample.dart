@@ -1,15 +1,18 @@
 import 'dart:math';
 
+import 'imu_cal.dart';
+
 class FlightSample {
   final int timeMs;
   final int rawPress;
-  final int accelX; // mg (LSM6DSO32 ±32g, raw ≈ mg 1:1)
+  final int accelX; // raw LSM6DSO32 counts (±32 g, ~1025 per g — see imu_cal.dart)
   final int accelY;
   final int accelZ;
-  final int gyroX; // raw int16, ±500 dps FS
+  final int gyroX; // raw counts (±500 dps, 17.5 mdps/LSB)
   final int gyroY;
   final int gyroZ;
   final double? altitudeM; // AGL metres — populated from CSV column; null for raw device downloads
+  final ImuCal imu;        // shared by every sample of a flight (FlightData.calibrated)
 
   const FlightSample({
     required this.timeMs,
@@ -21,17 +24,34 @@ class FlightSample {
     required this.gyroY,
     required this.gyroZ,
     this.altitudeM,
+    this.imu = ImuCal.nominal,
   });
+
+  FlightSample withImu(ImuCal c) => FlightSample(
+        timeMs: timeMs,
+        rawPress: rawPress,
+        accelX: accelX,
+        accelY: accelY,
+        accelZ: accelZ,
+        gyroX: gyroX,
+        gyroY: gyroY,
+        gyroZ: gyroZ,
+        altitudeM: altitudeM,
+        imu: c,
+      );
 
   double get timeSec => timeMs / 1000.0;
 
+  double get axG => imu.accel.xG(accelX);
+  double get ayG => imu.accel.yG(accelY);
+  double get azG => imu.accel.zG(accelZ);
+
   double get accelMagG {
-    final x = accelX / 1000.0;
-    final y = accelY / 1000.0;
-    final z = accelZ / 1000.0;
+    final x = axG, y = ayG, z = azG;
     return sqrt(x * x + y * y + z * z);
   }
 
-  // ±500 dps / 32768 LSB
-  static const double gyroScaleDps = 500.0 / 32768.0;
+  double get gxDps => imu.gxDps(gyroX);
+  double get gyDps => imu.gyDps(gyroY);
+  double get gzDps => imu.gzDps(gyroZ);
 }

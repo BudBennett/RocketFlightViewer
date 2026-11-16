@@ -3,6 +3,7 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import '../models/lps22hb.dart' as lps22hb;
+import '../models/flight_attitude.dart';
 import '../models/flight_data.dart';
 import '../utils/theme_utils.dart';
 
@@ -32,9 +33,14 @@ class _FlightChartState extends State<FlightChart>
   static const _altColorB   = Colors.pinkAccent;
   static const _accelColorA = Colors.orange;
   static const _accelColorB = Colors.teal;
+  static const _leanColorA  = Colors.purpleAccent;
+  static const _leanColorB  = Colors.lightGreen;
+  static const _rollColor   = Colors.amber;
 
-  Color get _colorA => _tabs.index == 0 ? _altColorA   : _accelColorA;
-  Color get _colorB => _tabs.index == 0 ? _altColorB   : _accelColorB;
+  Color get _colorA => switch (_tabs.index) {
+        0 => _altColorA, 1 => _accelColorA, _ => _leanColorA };
+  Color get _colorB => switch (_tabs.index) {
+        0 => _altColorB, 1 => _accelColorB, _ => _leanColorB };
 
   // Zoom state — null means "use data range"
   double? _zoomMinX, _zoomMaxX;
@@ -58,7 +64,7 @@ class _FlightChartState extends State<FlightChart>
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 2, vsync: this);
+    _tabs = TabController(length: 3, vsync: this);
     _tabs.addListener(() {
       if (!_tabs.indexIsChanging) {
         _resetZoom();
@@ -85,7 +91,11 @@ class _FlightChartState extends State<FlightChart>
       children: [
         TabBar(
           controller: _tabs,
-          tabs: const [Tab(text: 'Altitude'), Tab(text: 'Acceleration')],
+          tabs: const [
+            Tab(text: 'Altitude'),
+            Tab(text: 'Acceleration'),
+            Tab(text: 'Flight Path'),
+          ],
         ),
         Expanded(
           child: TabBarView(
@@ -93,6 +103,7 @@ class _FlightChartState extends State<FlightChart>
             children: [
               _buildAltitudeChart(),
               _buildAccelChart(),
+              _buildFlightPathChart(),
             ],
           ),
         ),
@@ -179,13 +190,132 @@ class _FlightChartState extends State<FlightChart>
     );
   }
 
+  // Lean (left axis) and roll rate (right axis), ignition → ejection.
+  // Comparing: lean of both flights only (roll for two flights is too busy).
+  Widget _buildFlightPathChart() {
+    final attA = FlightAttitude.compute(widget.data);
+    final attB = _isComparing ? FlightAttitude.compute(widget.data2!) : null;
+    final muted = TextStyle(fontSize: 11, color: secondaryTextColor(context));
+
+    if (!attA.hasCurves && (attB == null || !attB.hasCurves)) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(attA.unavailableReason, textAlign: TextAlign.center),
+        ),
+      );
+    }
+
+    List<FlSpot> leanSpots(FlightAttitude a) => a.hasCurves
+        ? [for (var i = 0; i < a.timeSec.length; i++) FlSpot(a.timeSec[i], a.leanDeg[i])]
+        : const [];
+    final spotsA = leanSpots(attA);
+    final spotsB = attB == null ? const <FlSpot>[] : leanSpots(attB);
+
+    // Roll angle (degrees turned since ignition) is drawn on the lean
+    // scale: its range [rLo, rHi] maps onto [0, leanTop]; the right-axis
+    // labels map back. Angle, not rate — people can picture an angle.
+    List<FlSpot> spotsR = const [];
+    double Function(double)? rollAt;
+    if (!_isComparing && attA.hasCurves) {
+      final leanTop = math.max(10.0, attA.leanDeg.reduce(math.max) * 1.1);
+      var rLo = math.min(0.0, attA.rollDeg.reduce(math.min));
+      var rHi = math.max(0.0, attA.rollDeg.reduce(math.max));
+      if (rHi - rLo < 30) {
+        final mid = (rHi + rLo) / 2;
+        rLo = mid - 15;
+        rHi = mid + 15;
+      }
+      final span = rHi - rLo;
+      double toY(double r) => (r - rLo) / span * leanTop;
+      rollAt = (y) => y / leanTop * span + rLo;
+      spotsR = [
+        for (var i = 0; i < attA.timeSec.length; i++)
+          FlSpot(attA.timeSec[i], toY(attA.rollDeg[i]))
+      ];
+    }
+
+    String note(FlightAttitude a, String who) {
+      if (!a.hasCurves) return '$who${a.unavailableReason}';
+      return '${who}ignition → ${a.endLabel}';
+    }
+    // Curves are always drawn; anything that makes them less trustworthy is
+    // listed in red above the plot.
+    final warnings = [
+      for (final (a, who) in [(attA, _isComparing ? 'A: ' : ''), if (attB != null) (attB, 'B: ')])
+        for (final w in a.warnings) '$who⚠ $w',
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(spacing: 16, children: [
+            Text('Lean — angle from vertical (°)',
+                style: muted.copyWith(color: _isComparing ? null : _leanColorA)),
+            if (spotsR.isNotEmpty)
+              Text('Roll about long axis — degrees turned since ignition (right axis)',
+                  style: muted.copyWith(color: _rollColor)),
+          ]),
+          Text(_isComparing
+              ? '${note(attA, 'A: ')}\n${note(attB!, 'B: ')}'
+              : note(attA, ''),
+              style: muted),
+          for (final w in warnings)
+            Text(w,
+                style: muted.copyWith(
+                    color: Theme.of(context).colorScheme.error,
+                    fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          Expanded(
+            child: spotsA.isEmpty && spotsB.isEmpty
+                ? const SizedBox()
+                : _lineChart(
+                    spotsA.isNotEmpty ? spotsA : spotsB,
+                    spotsA.isNotEmpty ? _leanColorA : _leanColorB,
+                    '°',
+                    spotsB: spotsA.isNotEmpty ? spotsB : const [],
+                    colorB: _leanColorB,
+                    spotsR: spotsR,
+                    colorR: _rollColor,
+                    rightValue: rollAt,
+                    rightUnit: '°',
+                    nameA: _isComparing ? null : 'Lean',
+                    nameR: 'Roll',
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _lineChart(
     List<FlSpot> spotsA,
     Color colorA,
     String yUnit, {
     List<FlSpot> spotsB = const [],
     Color colorB = Colors.red,
+    // Optional second quantity drawn on the same y range; rightValue maps a
+    // y value back to its own units for the right axis and tooltip.
+    List<FlSpot> spotsR = const [],
+    Color colorR = Colors.amber,
+    double Function(double y)? rightValue,
+    String rightUnit = '',
+    // Tooltip names; null = "A"/"B" when comparing, none otherwise.
+    String? nameA,
+    String? nameB,
+    String nameR = '',
   }) {
+    LineChartBarData bar(List<FlSpot> spots, Color c, double w) =>
+        LineChartBarData(
+          spots: spots,
+          isCurved: false,
+          color: c,
+          barWidth: w,
+          dotData: const FlDotData(show: false),
+          belowBarData: BarAreaData(show: false),
+        );
     if (spotsA.isEmpty) return const SizedBox();
 
     // Data range is the union of both datasets.
@@ -195,7 +325,11 @@ class _FlightChartState extends State<FlightChart>
     final dataMaxX = spotsB.isEmpty
         ? spotsA.last.x
         : math.max(spotsA.last.x, spotsB.last.x);
-    final allY = [...spotsA.map((s) => s.y), ...spotsB.map((s) => s.y)];
+    final allY = [
+      ...spotsA.map((s) => s.y),
+      ...spotsB.map((s) => s.y),
+      ...spotsR.map((s) => s.y),
+    ];
     final dataMinY = allY.reduce(math.min);
     final dataMaxY = allY.reduce(math.max);
     final yPad = (dataMaxY - dataMinY) * 0.05;
@@ -219,7 +353,7 @@ class _FlightChartState extends State<FlightChart>
     // Approximate chart area margins within the widget.
     // Left = y-axis reserved size; bottom = x-axis reserved + axis name label.
     const leftMargin   = 56.0;
-    const rightMargin  = 8.0;
+    final rightMargin  = rightValue != null ? 52.0 : 8.0;
     const topMargin    = 8.0;
     const bottomMargin = 52.0;
 
@@ -294,27 +428,61 @@ class _FlightChartState extends State<FlightChart>
                   touchTooltipData: LineTouchTooltipData(
                     // Background uses fl_chart's default (Colors.blueGrey.darken(15)),
                     // always dark regardless of theme — unchanged from before.
-                    getTooltipItems: (touchedSpots) => touchedSpots.map((s) {
-                      final prefix = spotsB.isNotEmpty
-                          ? (s.barIndex == 0 ? 'A: ' : 'B: ')
-                          : '';
+                    // One combined box: a labelled, line-coloured row per
+                    // series (A, B, R order), then the time at the bottom.
+                    // fl_chart wants one item per touched spot — the first
+                    // carries everything, the rest are null.
+                    getTooltipItems: (touched) {
+                      if (touched.isEmpty) return [];
                       // Force white text only in light mode, where the ambient
                       // text color is dark and unreadable on the dark tooltip bg.
-                      // Dark mode's ambient color already reads well unforced.
                       final isDark = Theme.of(context).brightness == Brightness.dark;
-                      return LineTooltipItem(
-                        '${prefix}t=${s.x.toStringAsFixed(2)}s\n'
-                        '${s.y.toStringAsFixed(2)} $yUnit',
-                        TextStyle(fontSize: 11, color: isDark ? null : Colors.white),
-                      );
-                    }).toList(),
+                      final base = TextStyle(fontSize: 11, color: isDark ? null : Colors.white);
+                      final rIndex = spotsR.isEmpty ? -1 : (spotsB.isNotEmpty ? 2 : 1);
+                      final sorted = [...touched]..sort((a, b) => a.barIndex.compareTo(b.barIndex));
+                      final spans = <TextSpan>[];
+                      for (final s in sorted) {
+                        final isR = s.barIndex == rIndex;
+                        final name = isR
+                            ? nameR
+                            : s.barIndex == 0
+                                ? (nameA ?? (spotsB.isNotEmpty ? 'A' : ''))
+                                : (nameB ?? 'B');
+                        final value = isR
+                            ? '${rightValue!(s.y).toStringAsFixed(0)}$rightUnit'
+                            : '${s.y.toStringAsFixed(2)} $yUnit';
+                        spans.add(TextSpan(
+                          text: '${spans.isEmpty ? '' : '\n'}'
+                              '${name.isEmpty ? '' : '$name: '}$value',
+                          style: base.copyWith(
+                              color: isR ? colorR : s.barIndex == 0 ? colorA : colorB,
+                              fontWeight: FontWeight.w600),
+                        ));
+                      }
+                      spans.add(TextSpan(
+                          text: '\nt = ${touched.first.x.toStringAsFixed(2)} s', style: base));
+                      return [
+                        LineTooltipItem('', base, children: spans),
+                        for (var i = 1; i < touched.length; i++) null,
+                      ];
+                    },
                   ),
                 ),
                 titlesData: FlTitlesData(
                   topTitles: const AxisTitles(
                       sideTitles: SideTitles(showTitles: false)),
-                  rightTitles: const AxisTitles(
-                      sideTitles: SideTitles(showTitles: false)),
+                  rightTitles: rightValue == null
+                      ? const AxisTitles(sideTitles: SideTitles(showTitles: false))
+                      : AxisTitles(
+                          sideTitles: SideTitles(
+                            showTitles: true,
+                            reservedSize: 44,
+                            interval: yStep,
+                            getTitlesWidget: (v, _) => Text(
+                                rightValue(v).toStringAsFixed(0),
+                                style: TextStyle(fontSize: 10, color: colorR)),
+                          ),
+                        ),
                   bottomTitles: AxisTitles(
                     axisNameWidget: const Text('Time (s)',
                         style: TextStyle(fontSize: 11)),
@@ -334,30 +502,19 @@ class _FlightChartState extends State<FlightChart>
                       reservedSize: 52,
                       interval: yStep,
                       getTitlesWidget: (v, _) {
+                        // Two y axes: colour each axis's labels like its line.
                         return Text(v.toStringAsFixed(yDecimals),
-                            style: const TextStyle(fontSize: 10));
+                            style: TextStyle(
+                                fontSize: 10,
+                                color: rightValue != null ? colorA : null));
                       },
                     ),
                   ),
                 ),
                 lineBarsData: [
-                  LineChartBarData(
-                    spots: spotsA,
-                    isCurved: false,
-                    color: colorA,
-                    barWidth: 1.5,
-                    dotData: const FlDotData(show: false),
-                    belowBarData: BarAreaData(show: false),
-                  ),
-                  if (spotsB.isNotEmpty)
-                    LineChartBarData(
-                      spots: spotsB,
-                      isCurved: false,
-                      color: colorB,
-                      barWidth: 1.5,
-                      dotData: const FlDotData(show: false),
-                      belowBarData: BarAreaData(show: false),
-                    ),
+                  bar(spotsA, colorA, 1.5),
+                  if (spotsB.isNotEmpty) bar(spotsB, colorB, 1.5),
+                  if (spotsR.isNotEmpty) bar(spotsR, colorR, 1.2),
                 ],
               ),
             ),
