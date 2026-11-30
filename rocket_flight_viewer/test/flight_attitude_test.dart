@@ -18,7 +18,14 @@ List<double> cross(List<double> a, List<double> b) =>
 /// rocket's axis is [axis] in payload coordinates. Rod leaned 10°.
 /// Boost 0-0.5 s at 5 g spinning 100 °/s about the axis; coast to 2 s with
 /// [pitchDps] about axis×up for the first second; ejection spike at 2 s.
-FlightData synth({double pitchDps = 0, double scatterDeg = 0, double rollDps = 100}) {
+FlightData synth({
+  double pitchDps = 0,
+  double scatterDeg = 0,
+  double rollDps = 100,
+  List<double> bias = const [0, 0, 0], // gyro zero-rate offset, dps
+  bool igniterJolt = false, // pad jolt 220-60 ms before t=0 (seen 2026-11-30)
+  bool handHeld = false,    // pad gyro wobbling the whole time
+}) {
   final axis = unit([1, 2, -0.5]);
   final q = unit(cross(axis, [0, 0, 1]));
   const lean0 = 10 * pi / 180;
@@ -33,9 +40,21 @@ FlightData synth({double pitchDps = 0, double scatterDeg = 0, double rollDps = 1
       accelX: a(accG[0]), accelY: a(accG[1]), accelZ: a(accG[2]),
       gyroX: w(gyroDps[0]), gyroY: w(gyroDps[1]), gyroZ: w(gyroDps[2]));
 
-  final samples = <FlightSample>[
-    for (var i = -25; i < 0; i++) s(i * 20, up, [0, 0, 0]),
-  ];
+  List<double> plusBias(List<double> g) => [for (var k = 0; k < 3; k++) g[k] + bias[k]];
+  final samples = <FlightSample>[];
+  for (var i = -25; i < 0; i++) {
+    var acc = up;
+    var gyro = [0.0, 0.0, 0.0];
+    if (handHeld) {
+      gyro = [30 * sin(i * 1.3), 20 * cos(i * 0.9), 25 * sin(i * 0.7)];
+    } else if (igniterJolt && i >= -11 && i <= -3) {
+      // Rocket rattles on the rod: big gyro swings, accel tipped ~15°.
+      final sgn = i.isEven ? 1.0 : -1.0;
+      gyro = [for (final c in axis) 40 * sgn * c];
+      acc = unit([for (var k = 0; k < 3; k++) up[k] + 0.27 * sgn * p[k]]);
+    }
+    samples.add(s(i * 20, acc, plusBias(gyro)));
+  }
   for (var t = 0; t <= 2000; t += 20) {
     List<double> acc;
     List<double> gyro;
@@ -54,7 +73,7 @@ FlightData synth({double pitchDps = 0, double scatterDeg = 0, double rollDps = 1
       acc = [for (final c in axis) 8 * c]; // ejection
       gyro = [0, 0, 0];
     }
-    samples.add(s(t, acc, gyro));
+    samples.add(s(t, acc, plusBias(gyro)));
   }
   return FlightData.calibrated(
     metadata: FlightMetadata(
@@ -93,6 +112,28 @@ void main() {
     expect(att.status, AttitudeStatus.shifted);
     expect(att.ok, isFalse);        // stats withhold the numbers
     expect(att.hasCurves, isTrue);  // the chart still draws them (dashed)
+  });
+
+  test('igniter jolt before thrust: bias and "up" from the still stretch', () {
+    // Before the fix the jolt samples were averaged in: std > 2 dps → no
+    // bias, and the tipped accel skewed the pad "up".
+    final d = synth(bias: [-2.2, 0.25, -0.15], igniterJolt: true);
+    expect(d.padStillRange, (0, 14));
+    final b = d.imu.gyroBias!;
+    expect(b.bx * gyroDpsPerLsb, closeTo(-2.2, 0.02));
+    expect(b.by * gyroDpsPerLsb, closeTo(0.25, 0.02));
+    expect(b.bz * gyroDpsPerLsb, closeTo(-0.15, 0.02));
+    final att = FlightAttitude.compute(d);
+    expect(att.biasCorrected, isTrue);
+    expect(att.warnings, isEmpty);
+    expect(att.launchLeanDeg!, closeTo(10, 0.2));
+    expect(att.maxRollRateDps!, closeTo(100, 0.5));
+  });
+
+  test('hand-held pad wobble: no bias', () {
+    final d = synth(handHeld: true);
+    expect(d.padStillRange, isNull);
+    expect(d.imu.gyroBias, isNull);
   });
 
   test('flights without pre-launch gyro get no flight path', () {

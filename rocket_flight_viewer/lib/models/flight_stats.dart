@@ -58,15 +58,21 @@ class FlightStats {
     final samples = data.samples;
     final pre = min(data.metadata.preLaunchCount, samples.length);
     double gx = 0, gy = 0, gz = 0;
-    int n = 0;
-    for (int i = 0; i < pre; i++) {
-      final s = samples[i];
-      if (s.accelMagG >= FlightData.restingAccelMagGMax) continue;
-      gx += s.axG; gy += s.ayG; gz += s.azG;
-      n++;
+    final still = data.padStillAccelG; // rail launch: the truly still stretch
+    if (still != null) {
+      gx = still[0]; gy = still[1]; gz = still[2];
+    } else {
+      // Hand toss / older file: every resting pre-launch sample.
+      int n = 0;
+      for (int i = 0; i < pre; i++) {
+        final s = samples[i];
+        if (s.accelMagG >= FlightData.restingAccelMagGMax) continue;
+        gx += s.axG; gy += s.ayG; gz += s.azG;
+        n++;
+      }
+      if (n == 0) return null; // no resting reference (e.g. pre-2.0 CSV)
+      gx /= n; gy /= n; gz /= n;
     }
-    if (n == 0) return null; // no resting reference (e.g. pre-2.0 CSV)
-    gx /= n; gy /= n; gz /= n;
     final gMag = sqrt(gx * gx + gy * gy + gz * gz); // g (≈1 when calibrated)
     if (gMag < 0.5) return null;
     final ux = gx / gMag, uy = gy / gMag, uz = gz / gMag;

@@ -135,7 +135,10 @@ class FlightAttitude {
         if (s[i].timeMs < ignMs && s[i].accelMagG < FlightData.restingAccelMagGMax) i
     ].length;
     List<double> up;
-    if (nPad >= 3) {
+    final still = data.padStillAccelG;
+    if (still != null) {
+      up = _unit(still); // still stretch only — no igniter jolt
+    } else if (nPad >= 3) {
       up = _unit(meanAccel((x) => x.accelMagG < FlightData.restingAccelMagGMax));
     } else {
       problem(AttitudeStatus.noPad,

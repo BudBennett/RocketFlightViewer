@@ -64,27 +64,92 @@ class FlightData {
   // the "bias" is just hand motion, so report none rather than subtract it.
   static const _maxBiasStdDps = 2.0;
 
-  GyroBias? _padGyroBias() {
+  // A sample-to-sample gyro change above this ends a still stretch. Resting
+  // noise changes by ~0.2 dps per sample; the igniter jolt ~160 ms before
+  // thrust on the 2026-11-30 A8-3 flight jumped by ~40 dps.
+  static const _maxStillStepDps = 3.0;
+
+  /// Sample indices [start, end) of the longest stretch before ignition in
+  /// which the payload sat still on the pad: every sample below
+  /// [restingAccelMagGMax], no gyro jump above [_maxStillStepDps] between
+  /// neighbours, at least [_minBiasSamples] long and per-axis gyro std within
+  /// [_maxBiasStdDps]. A tie goes to the later stretch (closer to launch).
+  /// Null when there is none (hand toss, or no pre-launch gyro). Using only
+  /// this stretch keeps the igniter jolt just before thrust out of the pad
+  /// gyro bias and the pad "up" direction.
+  (int, int)? get padStillRange {
     if (!metadata.preLaunchGyro) return null;
     final n = min(metadata.preLaunchCount, samples.length);
     final ign = ignitionOffsetMs;
-    final used = [
-      for (var i = 0; i < n; i++)
-        if (samples[i].timeMs < ign && samples[i].accelMagG < restingAccelMagGMax)
-          samples[i]
-    ];
-    if (used.length < _minBiasSamples) return null;
-    final maxStd = _maxBiasStdDps / gyroDpsPerLsb;
-    double? meanIfStill(int Function(FlightSample) f) {
-      final m = used.fold<double>(0, (a, s) => a + f(s)) / used.length;
-      final v = used.fold<double>(0, (a, s) => a + (f(s) - m) * (f(s) - m)) / used.length;
-      return sqrt(v) <= maxStd ? m : null;
+    final maxStep = _maxStillStepDps / gyroDpsPerLsb;
+    bool jump(FlightSample a, FlightSample b) =>
+        (a.gyroX - b.gyroX).abs() > maxStep ||
+        (a.gyroY - b.gyroY).abs() > maxStep ||
+        (a.gyroZ - b.gyroZ).abs() > maxStep;
+    var bestS = 0, bestE = 0, runS = -1;
+    for (var i = 0; i <= n; i++) {
+      final resting = i < n &&
+          samples[i].timeMs < ign &&
+          samples[i].accelMagG < restingAccelMagGMax;
+      final breaks = !resting || (runS >= 0 && jump(samples[i], samples[i - 1]));
+      if (breaks) {
+        if (runS >= 0 && i - runS >= bestE - bestS) {
+          bestS = runS;
+          bestE = i;
+        }
+        runS = resting ? i : -1;
+      } else if (runS < 0) {
+        runS = i;
+      }
     }
-    final x = meanIfStill((s) => s.gyroX);
-    final y = meanIfStill((s) => s.gyroY);
-    final z = meanIfStill((s) => s.gyroZ);
-    if (x == null || y == null || z == null) return null;
-    return GyroBias(x, y, z);
+    final len = bestE - bestS;
+    if (len < _minBiasSamples) return null;
+    final maxStd = _maxBiasStdDps / gyroDpsPerLsb;
+    bool still(int Function(FlightSample) f) {
+      var m = 0.0;
+      for (var i = bestS; i < bestE; i++) {
+        m += f(samples[i]);
+      }
+      m /= len;
+      var v = 0.0;
+      for (var i = bestS; i < bestE; i++) {
+        v += (f(samples[i]) - m) * (f(samples[i]) - m);
+      }
+      return sqrt(v / len) <= maxStd;
+    }
+    if (!still((s) => s.gyroX) || !still((s) => s.gyroY) || !still((s) => s.gyroZ)) {
+      return null;
+    }
+    return (bestS, bestE);
+  }
+
+  /// Mean calibrated accel (g, payload frame) over [padStillRange] — gravity
+  /// on the pad — or null when there is no still stretch.
+  List<double>? get padStillAccelG {
+    final r = padStillRange;
+    if (r == null) return null;
+    final (a, b) = r;
+    final v = [0.0, 0.0, 0.0];
+    for (var i = a; i < b; i++) {
+      v[0] += samples[i].axG;
+      v[1] += samples[i].ayG;
+      v[2] += samples[i].azG;
+    }
+    return [v[0] / (b - a), v[1] / (b - a), v[2] / (b - a)];
+  }
+
+  GyroBias? _padGyroBias() {
+    final r = padStillRange;
+    if (r == null) return null;
+    final (a, b) = r;
+    double mean(int Function(FlightSample) f) {
+      var m = 0.0;
+      for (var i = a; i < b; i++) {
+        m += f(samples[i]);
+      }
+      return m / (b - a);
+    }
+    return GyroBias(mean((s) => s.gyroX), mean((s) => s.gyroY), mean((s) => s.gyroZ));
   }
 
   /// The calibration applied to this flight's samples.
