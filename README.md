@@ -11,12 +11,13 @@ The payload firmware is built into the app. The Windows and Linux versions can i
 | Connect over USB, battery voltage, live sensor values | Yes | Yes |
 | Download all stored flights, save as CSV, erase | Yes | Yes |
 | Flight stats: altitude, velocity, acceleration, descent rate, launch lean, roll rate, event times | Yes | Yes |
-| Payload settings, Sleep (Charging) | Yes | Yes |
+| Change payload settings | Yes | Yes |
+| Put the payload to sleep while it charges | Yes | Yes |
 | Open saved flights and compare the stats of two flights | Yes | Yes |
 | Plots: altitude, acceleration, flight path (lean and roll) | Yes | No |
 | 3D Replay: the rocket's lean and roll from ignition to ejection | Yes | No |
 | Accelerometer calibration | Yes | No |
-| Payload firmware update | Yes | No |
+| Payload firmware updates via Viewer app | Yes | No |
 | Serial monitor | Yes | No |
 
 ## Flight storage
