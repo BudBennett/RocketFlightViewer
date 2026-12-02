@@ -2,7 +2,7 @@
 
 Flight data viewer and setup tool for the RocketPayload, a small model rocket flight recorder (barometric altitude + 6-axis IMU).
 
-Version 2.2 works with RocketPayload firmware 2.2. The firmware is built into the app, and the desktop app can install it over the USB cable.
+The payload firmware is built into the app. The Windows and Linux versions can install it over the USB cable.
 
 ## Features
 
@@ -23,21 +23,13 @@ Version 2.2 works with RocketPayload firmware 2.2. The firmware is built into th
 
 The payload stores flights one after another until its memory is full. Flights are never overwritten. When there is no room for another flight, the payload sounds an SOS and won't arm until the memory is erased. The number of flights depends on the memory size (64 KB to 512 KB).
 
-## Updating from an earlier version
-
-1. **Download your flights with your old Viewer first.** This Viewer can't read flights recorded by firmware older than 2.2.
-2. Connect the payload to this Viewer (Windows or Linux) and accept the firmware update.
-3. Press Erase once to set up the memory. The payload won't arm until you do.
-
-Viewers older than 2.2 can't read a payload that runs firmware 2.2. Payloads with firmware older than 2.1 can't be updated over USB and need a one-time factory update. Hardware version v1 is not supported.
-
 ## Installation
 
 Download the latest release for your platform from the [Releases](../../releases) page.
 
 - **Windows:** extract the zip and run `rocket_flight_viewer.exe`.
 - **Linux x64:** extract the zip and follow `LINUX-README.txt` in the `bundle` folder.
-- **Android:** open the APK on your phone and allow the install. If Android won't install over an older version, uninstall the old app first.
+- **Android:** open the APK on your phone and allow the install.
 
 There is no Mac or iOS build.
 
