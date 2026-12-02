@@ -1,44 +1,51 @@
 # RocketFlightViewer
 
-Flight data viewer and configurator for the RocketPayload model rocket flight recorder (PIC16F18345-based, barometric altitude + 6-axis IMU).
+Flight data viewer and setup tool for the RocketPayload, a small model rocket flight recorder (barometric altitude + 6-axis IMU).
+
+Version 2.2 works with RocketPayload firmware 2.2. The firmware is built into the app, and the desktop app can install it over the USB cable.
 
 ## Features
 
-- Connect via USB serial (Windows / Linux desktop) or USB serial (Android), 57600 baud
-- Download and display flight data: pressure-derived altitude, 3-axis acceleration
-- Flight stats summary (max altitude, max accel, burnout/apogee/landing times) auto-detected from the sample data for all payload variants
-- Compare two flights side-by-side (overlaid plots and delta stats)
-- PRO: select and download from up to 8 stored on-board flights (sequential slots, oldest overwritten on wraparound) — STANDARD stores 1 flight at a time
-- Configure arming threshold, launch-confirm sample count, and fast-phase sample rate (50/25/10 Hz)
-- View battery voltage while connected to USB
-- Export flight data to CSV (raw pressure, computed altitude, accel, gyro, and ground-reference/metadata header)
+| Feature | Windows / Linux | Android |
+|---|---|---|
+| Connect over USB, battery voltage, live sensor values | Yes | Yes |
+| Download all stored flights, save as CSV, erase | Yes | Yes |
+| Flight stats: altitude, velocity, acceleration, descent rate, launch lean, roll rate, event times | Yes | Yes |
+| Payload settings, Sleep (Charging) | Yes | Yes |
+| Open saved flights and compare the stats of two flights | Yes | Yes |
+| Plots: altitude, acceleration, flight path (lean and roll) | Yes | No |
+| 3D Replay: the rocket's lean and roll from ignition to ejection | Yes | No |
+| Accelerometer calibration | Yes | No |
+| Payload firmware update | Yes | No |
+| Serial monitor | Yes | No |
 
-## v2 Payload Hardware Compatibility Only
+## Flight storage
 
-| Variant | Stats | Full Data Download | Plots | Multi-Flight Storage | EEPROM |
-|---|---|---|---|---|---|
-| STANDARD | Yes | Yes | Yes | No (1 flight) | 64KB |
-| PRO | Yes | Yes | Yes | Yes (8 flights, wraparound) | 512KB |
+The payload stores flights one after another until its memory is full. Flights are never overwritten. When there is no room for another flight, the payload sounds an SOS and won't arm until the memory is erased. The number of flights depends on the memory size (64 KB to 512 KB).
 
-Both variants support either of two interchangeable barometer options (LPS22HB or BMP581).
+## Updating from an earlier version
 
-There is no longer support for hardware version v1.
+1. **Download your flights with your old Viewer first.** This Viewer can't read flights recorded by firmware older than 2.2.
+2. Connect the payload to this Viewer (Windows or Linux) and accept the firmware update.
+3. Press Erase once to set up the memory. The payload won't arm until you do.
+
+Viewers older than 2.2 can't read a payload that runs firmware 2.2. Payloads with firmware older than 2.1 can't be updated over USB and need a one-time factory update. Hardware version v1 is not supported.
 
 ## Installation
 
 Download the latest release for your platform from the [Releases](../../releases) page.
 
-No installation required — just run the executable (Windows/Linux) or install the APK (Android). There is no Mac build yet. An iOS build is not planned because it requires a Bluetooth connection.
+- **Windows:** extract the zip and run `rocket_flight_viewer.exe`.
+- **Linux x64:** extract the zip and follow `LINUX-README.txt` in the `bundle` folder.
+- **Android:** open the APK on your phone and allow the install. If Android won't install over an older version, uninstall the old app first.
 
-## Requirements (running from source)
-
-- [Flutter SDK](https://flutter.dev/docs/get-started/install) 3.x or later
-- `flutter pub get`
-- `flutter run` (or the platform build scripts: `build.ps1` for Windows, `build_android.ps1` for Android, `build_linux.sh` for Linux)
+There is no Mac or iOS build.
 
 ## Connection
 
-**USB serial (Windows / Linux desktop):** The payload's v2 PCB has an onboard MCP2221A USB-serial chip — connect directly via USB cable, no external adapter or drivers needed. Shows up as a standard serial/COM port at 57600 baud.
+Connect the payload directly with a USB Type-C cable. The battery must be plugged in. No adapter or driver is needed. The payload shows up as a serial port (57600 baud).
 
-**USB serial (Android):** Connect via USB type-C cable. No OTG cable required.
+## Running from source
 
+- [Flutter SDK](https://flutter.dev/docs/get-started/install) 3.x or later
+- `cd rocket_flight_viewer`, `flutter pub get`, `flutter run`
