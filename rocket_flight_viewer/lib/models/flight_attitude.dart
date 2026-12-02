@@ -37,6 +37,13 @@ class FlightAttitude {
   /// (integrated roll rate, unwrapped — 720 = two full turns). Plotted
   /// instead of the rate: people can picture an angle, not a rate.
   final List<double> rollDeg;
+  /// Full orientation for the 3D replay, one per [timeSec] entry: the nose
+  /// direction and a fin direction (unit, at right angles) in a world frame
+  /// with z up and x toward the launch lean. There is no compass, so the
+  /// world heading is arbitrary.
+  final List<List<double>> noseWorld;
+  final List<List<double>> finWorld;
+  final int firstSample;          // FlightData.samples index of timeSec[0]
   final double? launchLeanDeg;
   final double? maxRollRateDps;   // magnitude
   final double? boostScatterDeg;  // RMS spread of the boost thrust direction
@@ -53,6 +60,9 @@ class FlightAttitude {
     this.leanDeg = const [],
     this.rollRateDps = const [],
     this.rollDeg = const [],
+    this.noseWorld = const [],
+    this.finWorld = const [],
+    this.firstSample = 0,
     this.launchLeanDeg,
     this.maxRollRateDps,
     this.boostScatterDeg,
@@ -91,6 +101,16 @@ class FlightAttitude {
 
   static double _dot(List<double> a, List<double> b) =>
       a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+  static List<double> _cross(List<double> a, List<double> b) => [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+      ];
+
+  /// Any unit vector at right angles to [v].
+  static List<double> _perp(List<double> v) =>
+      _unit(_cross(v, v[0].abs() < 0.7 ? [1.0, 0.0, 0.0] : [0.0, 1.0, 0.0]));
 
   static double _angleDeg(List<double> a, List<double> b) =>
       acos(_dot(a, b).clamp(-1.0, 1.0)) * 180 / pi;
@@ -215,6 +235,16 @@ class FlightAttitude {
 
     final t = <double>[], lean = <double>[], roll = <double>[], rollAng = <double>[];
     var u = [...up];
+    // World x as seen from the payload: the horizontal part of the rocket
+    // axis (any horizontal direction if the rod is vertical).
+    final along = _dot(axis, up);
+    final horiz = [for (var k = 0; k < 3; k++) axis[k] - along * up[k]];
+    var north = _dot(horiz, horiz) < 1e-8 ? _perp(up) : _unit(horiz);
+    // Marked fin: faces the replay's starting camera (world -y), turned a
+    // little so it isn't seen edge-on.
+    final west0 = _cross(up, north), side = _cross(axis, west0);
+    final fin = [for (var k = 0; k < 3; k++) -0.8 * west0[k] - 0.6 * side[k]];
+    final noseW = <List<double>>[], finW = <List<double>>[];
     var maxRoll = 0.0;
     for (var i = ign; i <= endIdx; i++) {
       if (i > ign) {
@@ -227,15 +257,20 @@ class FlightAttitude {
         if (wMag > 0 && dt > 0) {
           final k = [w[0] / wMag, w[1] / wMag, w[2] / wMag];
           final phi = -wMag * dt;
-          final c = cos(phi), sn = sin(phi), kd = _dot(k, u);
-          final kx = [k[1] * u[2] - k[2] * u[1], k[2] * u[0] - k[0] * u[2], k[0] * u[1] - k[1] * u[0]];
-          u = _unit([
-            u[0] * c + kx[0] * sn + k[0] * kd * (1 - c),
-            u[1] * c + kx[1] * sn + k[1] * kd * (1 - c),
-            u[2] * c + kx[2] * sn + k[2] * kd * (1 - c),
-          ]);
+          final c = cos(phi), sn = sin(phi);
+          List<double> turn(List<double> v) {
+            final kd = _dot(k, v), kx = _cross(k, v);
+            return _unit([
+              for (var j = 0; j < 3; j++) v[j] * c + kx[j] * sn + k[j] * kd * (1 - c)
+            ]);
+          }
+          u = turn(u);
+          north = turn(north);
         }
       }
+      final west = _cross(u, north);
+      noseW.add([_dot(north, axis), _dot(west, axis), _dot(u, axis)]);
+      finW.add([_dot(north, fin), _dot(west, fin), _dot(u, fin)]);
       final r = _dot(omega(s[i]), axis);
       // Roll angle: trapezoid-integrated roll rate, 0 at ignition.
       final ang = rollAng.isEmpty
@@ -261,6 +296,9 @@ class FlightAttitude {
       leanDeg: lean,
       rollRateDps: roll,
       rollDeg: rollAng,
+      noseWorld: noseW,
+      finWorld: finW,
+      firstSample: ign,
       launchLeanDeg: _angleDeg(axis, up),
       maxRollRateDps: maxRoll,
       boostScatterDeg: scatter,

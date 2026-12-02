@@ -107,6 +107,27 @@ void main() {
     expect(att.leanDeg.last, closeTo(30, 0.5));
   });
 
+  test('3D orientation agrees with lean and roll', () {
+    double dot(List<double> a, List<double> b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    final att = FlightAttitude.compute(synth(pitchDps: -20));
+    expect(att.noseWorld.length, att.timeSec.length);
+    for (var i = 0; i < att.timeSec.length; i++) {
+      expect(dot(att.noseWorld[i], att.finWorld[i]), closeTo(0, 1e-6));
+      expect(acos(att.noseWorld[i][2].clamp(-1.0, 1.0)) * 180 / pi,
+          closeTo(att.leanDeg[i], 1e-4));
+    }
+    // Starts leaning toward +x by the rod angle.
+    expect(att.noseWorld.first[0], closeTo(sin(10 * pi / 180), 0.004));
+    expect(att.noseWorld.first[1], closeTo(0, 1e-6));
+
+    // Pure roll: the fin turns right-handed about a nose that stays put.
+    final spin = FlightAttitude.compute(synth());
+    final n = spin.noseWorld.last, f0 = spin.finWorld.first, f1 = spin.finWorld.last;
+    expect(dot(n, spin.noseWorld.first), closeTo(1, 1e-4));
+    final turned = atan2(dot(cross(f0, f1), n), dot(f0, f1)) * 180 / pi;
+    expect(turned, closeTo(spin.rollDeg.last, 0.3));
+  });
+
   test('scattered boost direction = payload shifted', () {
     final att = FlightAttitude.compute(synth(scatterDeg: 30));
     expect(att.status, AttitudeStatus.shifted);

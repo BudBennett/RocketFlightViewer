@@ -6,6 +6,7 @@ import '../models/lps22hb.dart' as lps22hb;
 import '../models/flight_attitude.dart';
 import '../models/flight_data.dart';
 import '../utils/theme_utils.dart';
+import 'flight_replay.dart';
 
 class FlightChart extends StatefulWidget {
   final FlightData data;
@@ -64,7 +65,7 @@ class _FlightChartState extends State<FlightChart>
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 3, vsync: this);
+    _tabs = TabController(length: 4, vsync: this);
     _tabs.addListener(() {
       if (!_tabs.indexIsChanging) {
         _resetZoom();
@@ -95,6 +96,7 @@ class _FlightChartState extends State<FlightChart>
             Tab(text: 'Altitude'),
             Tab(text: 'Acceleration'),
             Tab(text: 'Flight Path'),
+            Tab(text: '3D Replay'),
           ],
         ),
         Expanded(
@@ -104,6 +106,13 @@ class _FlightChartState extends State<FlightChart>
               _buildAltitudeChart(),
               _buildAccelChart(),
               _buildFlightPathChart(),
+              FlightReplay(
+                data: widget.data,
+                data2: _isComparing ? widget.data2 : null,
+                useImperial: widget.useImperial,
+                colorA: _leanColorA,
+                colorB: _leanColorB,
+              ),
             ],
           ),
         ),
