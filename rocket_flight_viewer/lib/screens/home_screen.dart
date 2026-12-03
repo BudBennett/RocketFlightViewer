@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../controllers/flight_controller.dart';
+import '../widgets/chart_stats_layout.dart';
 import '../widgets/flight_chart.dart';
 import '../widgets/live_widget.dart';
 import '../widgets/stats_widget.dart';
@@ -118,8 +119,6 @@ class _FlightDataTab extends StatefulWidget {
 }
 
 class _FlightDataTabState extends State<_FlightDataTab> {
-  bool _statsVisible = true;
-
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.ctrl;
@@ -223,43 +222,16 @@ class _FlightDataTabState extends State<_FlightDataTab> {
             ),
           ),
           Expanded(
-            child: FlightChart(
-              data: ctrl.flightData!,
-              useImperial: ctrl.useImperial,
+            child: ChartStatsLayout(
+              chart: FlightChart(
+                data: ctrl.flightData!,
+                useImperial: ctrl.useImperial,
+              ),
+              stats: ctrl.flightStats == null
+                  ? null
+                  : StatsWidget(stats: ctrl.flightStats!),
             ),
           ),
-          if (ctrl.flightStats != null) ...[
-            InkWell(
-              onTap: () => setState(() => _statsVisible = !_statsVisible),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      _statsVisible ? Icons.expand_less : Icons.expand_more,
-                      size: 16,
-                      color: Theme.of(context).colorScheme.outline,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      _statsVisible ? 'Hide Stats' : 'Show Stats',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.outline,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (_statsVisible)
-              SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                child: StatsWidget(
-                  stats: ctrl.flightStats!,
-                ),
-              ),
-          ],
         ],
       );
     }

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../controllers/flight_controller.dart';
+import '../widgets/chart_stats_layout.dart';
 import '../widgets/flight_chart.dart';
 import '../widgets/stats_widget.dart';
 import '../utils/theme_utils.dart';
@@ -14,7 +15,6 @@ class HistoryScreen extends StatefulWidget {
 }
 
 class _HistoryScreenState extends State<HistoryScreen> {
-  bool _statsVisible = true;
   Color _colorA = Colors.blue;
   Color _colorB = Colors.pinkAccent;
 
@@ -132,52 +132,22 @@ class _HistoryScreenState extends State<HistoryScreen> {
         );
       }
 
-      return Column(
-        children: [
-          Expanded(
-            child: FlightChart(
-              data: data,
-              useImperial: ctrl.useImperial,
-              data2: ctrl.historyData2,
-              onColorsChanged: (a, b) => setState(() { _colorA = a; _colorB = b; }),
-            ),
-          ),
-          if (ctrl.historyStats != null) ...[
-            InkWell(
-              onTap: () => setState(() => _statsVisible = !_statsVisible),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      _statsVisible ? Icons.expand_less : Icons.expand_more,
-                      size: 16,
-                      color: Theme.of(context).colorScheme.outline,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      _statsVisible ? 'Hide Stats' : 'Show Stats',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.outline,
-                      ),
-                    ),
-                  ],
-                ),
+      return ChartStatsLayout(
+        sidePanelWidth: ctrl.historyStats2 != null ? 560 : 380,
+        chart: FlightChart(
+          data: data,
+          useImperial: ctrl.useImperial,
+          data2: ctrl.historyData2,
+          onColorsChanged: (a, b) => setState(() { _colorA = a; _colorB = b; }),
+        ),
+        stats: ctrl.historyStats == null
+            ? null
+            : StatsWidget(
+                stats: ctrl.historyStats!,
+                stats2: ctrl.historyStats2,
+                colorA: _colorA,
+                colorB: _colorB,
               ),
-            ),
-            if (_statsVisible)
-              SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                child: StatsWidget(
-                  stats: ctrl.historyStats!,
-                  stats2: ctrl.historyStats2,
-                  colorA: _colorA,
-                  colorB: _colorB,
-                ),
-              ),
-          ],
-        ],
       );
     }
 
