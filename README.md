@@ -42,3 +42,7 @@ Connect the payload directly with a USB Type-C cable. The battery must be plugge
 
 - [Flutter SDK](https://flutter.dev/docs/get-started/install) 3.x or later
 - `cd rocket_flight_viewer`, `flutter pub get`, `flutter run`
+
+## License
+
+MIT. See [LICENSE](LICENSE).
